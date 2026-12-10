@@ -313,7 +313,8 @@ def install(path, service, outbound):
 
 
 def prompt_target():
-    raw_path = Path(input("V2Ray 配置文件的绝对路径：").strip())
+    default_path = "/etc/v2ray/config.json"
+    raw_path = Path(input(f"V2Ray 配置文件的绝对路径 [{default_path}]：").strip() or default_path)
     if not raw_path.is_absolute():
         raise SetupError("请使用绝对路径。")
     path = raw_path.resolve(strict=True)
