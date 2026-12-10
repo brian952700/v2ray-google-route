@@ -1,4 +1,5 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
+# Managed by v2ray-google-route.
 """Interactively configure Google service routing on a V2Fly systemd server."""
 
 import base64
@@ -21,6 +22,9 @@ import warnings
 
 
 TAG = "google-services-egress"
+COMMAND_PATH = Path("/usr/local/bin/gg")
+STATE_PATH = Path("/var/lib/v2ray-google-route/settings.json")
+COMMAND_MARKER = b"#!/usr/bin/python3\n# Managed by v2ray-google-route.\n"
 GOOGLE_RULE = {
     "type": "field",
     "domain": [
@@ -280,7 +284,7 @@ def install(path, service, outbound):
         print("配置校验通过。应用将重启 V2Ray，现有连接可能短暂中断。")
         if input("确认应用并重启？输入 yes 继续 [默认取消]：").strip().lower() != "yes":
             print("已取消。")
-            return
+            return False
         if path.stat().st_ino != metadata.st_ino or path.read_bytes() != original:
             raise SetupError("配置文件已被其它程序修改，请重新运行脚本。")
         if service_core(service, path)[:2] != (core, cwd):
@@ -303,13 +307,12 @@ def install(path, service, outbound):
                 raise SetupError("新配置未成功启动，已恢复原配置且服务正在运行。") from None
             raise SetupError(f"服务恢复检查失败，请检查 systemd。原配置备份位于 {backup}") from None
         print(f"{service} 正在运行。请使用现有 VMess 客户端验证目标网站。")
+        return True
     finally:
         candidate.unlink(missing_ok=True)
 
 
-def main():
-    if os.geteuid() != 0 or not sys.stdin.isatty():
-        raise SetupError("请在 Debian 服务器终端使用 sudo python3 运行此脚本。")
+def prompt_target():
     raw_path = Path(input("V2Ray 配置文件的绝对路径：").strip())
     if not raw_path.is_absolute():
         raise SetupError("请使用绝对路径。")
@@ -319,17 +322,97 @@ def main():
         raise SetupError("systemd 服务名格式无效。")
     if not service.endswith(".service"):
         service += ".service"
-    choice = input("出口类型 [1 = VLESS, 2 = Shadowsocks]：").strip().lower()
-    protocol = {"1": "vless", "2": "ss", "vless": "vless", "ss": "ss"}.get(choice)
-    if not protocol:
-        raise SetupError("出口类型请选择 1 或 2。")
+    return path, service
+
+
+def prompt_outbound():
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        link = getpass.getpass(f"粘贴 {protocol}:// 出口链接（输入不回显）：").strip()
-    outbound = parse_outbound(link, protocol)
+        link = getpass.getpass("粘贴 vless:// 或 ss:// 出口链接（输入不回显）：").strip()
+    protocol = link.partition("://")[0]
+    if protocol not in {"vless", "ss"}:
+        raise SetupError("请粘贴以 vless:// 或 ss:// 开头的完整出口链接。")
+    return parse_outbound(link, protocol)
+
+
+def prepare_manager(script):
+    directory = STATE_PATH.parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    state_dir = directory.lstat()
+    if (not stat.S_ISDIR(state_dir.st_mode) or state_dir.st_uid != 0
+            or stat.S_IMODE(state_dir.st_mode) != 0o700):
+        raise SetupError(f"管理目录必须由 root 所有且权限为 0700：{directory}")
+    if COMMAND_PATH.exists() or COMMAND_PATH.is_symlink():
+        current = COMMAND_PATH.lstat()
+        if (not stat.S_ISREG(current.st_mode) or current.st_uid != 0
+                or not COMMAND_PATH.read_bytes().startswith(COMMAND_MARKER)):
+            raise SetupError(f"{COMMAND_PATH} 已被其它程序占用。")
+    data = script.read_bytes().replace(b"\r\n", b"\n")
+    if not data.startswith(COMMAND_MARKER):
+        raise SetupError("安装脚本格式无效，请重新下载。")
+    return data
+
+
+def save_manager(script_data, path, service):
+    files = [
+        (COMMAND_PATH, script_data, 0o755),
+        (STATE_PATH, (json.dumps({"path": str(path), "service": service}) + "\n").encode(), 0o600),
+    ]
+    for target, data, mode in files:
+        temporary = write_file(target, data, None, None, ".gg-install-")
+        try:
+            temporary.chmod(mode)
+            os.replace(temporary, target)
+        finally:
+            temporary.unlink(missing_ok=True)
+    print("管理菜单已安装。以后在终端输入 gg 即可打开。")
+
+
+def menu(script, script_data):
+    target = None
+    if STATE_PATH.exists():
+        settings = json.loads(STATE_PATH.read_bytes())
+        target = (Path(settings["path"]), settings["service"])
+    while True:
+        print("\nV2Ray Google 分流管理")
+        if target:
+            path, service = target
+            print(f"服务：{service}\n配置：{path}")
+        print("1. 安装或重新配置\n2. 更新出口链接\n0. 退出")
+        choice = input("请选择：").strip()
+        try:
+            if choice == "0":
+                return
+            if choice == "1":
+                path, service = prompt_target()
+                if install(path, service, prompt_outbound()):
+                    save_manager(script_data, path, service)
+                    target = (path, service)
+            elif choice == "2" and target:
+                path, service = target
+                if install(path, service, prompt_outbound()) and script != COMMAND_PATH:
+                    save_manager(script_data, path, service)
+            elif choice == "2":
+                print("请先选择 1 完成安装。")
+            else:
+                print("请输入 0、1 或 2。")
+        except SetupError as error:
+            print(error)
+        except (OSError, ValueError, subprocess.SubprocessError, getpass.GetPassWarning) as error:
+            print(f"操作失败（{type(error).__name__}）。请检查文件路径、JSON 格式与服务状态。")
+
+
+def main():
+    script = Path(__file__).resolve()
+    if not sys.stdin.isatty():
+        raise SetupError("请在 Debian 服务器终端运行此脚本。")
+    if os.geteuid() != 0:
+        if script == COMMAND_PATH:
+            os.execv("/usr/bin/sudo", ["sudo", "--", str(COMMAND_PATH)])
+        raise SetupError("首次安装请在终端使用 sudo python3 运行此脚本。")
     with open("/run/lock/v2ray-google-route.lock", "a", opener=private_lock) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        install(path, service, outbound)
+        menu(script, prepare_manager(script))
 
 
 def private_lock(path, flags):

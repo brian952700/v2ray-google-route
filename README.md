@@ -4,13 +4,17 @@
 
 ## 运行
 
-下载仓库中的 `v2ray-google-route.py` 到 Debian 服务器，在脚本所在目录执行：
+在 Debian 服务器终端下载并启动安装菜单：
 
 ```sh
-sudo python3 v2ray-google-route.py
+curl -fsSL https://raw.githubusercontent.com/brian952700/v2ray-google-route/main/v2ray-google-route.py -o v2ray-google-route.py && sudo python3 ./v2ray-google-route.py
 ```
 
-按提示输入配置文件的绝对路径、服务名、出口类型和完整分享链接。服务名默认是 `v2ray.service`。分享链接输入时不回显，请只在服务器终端粘贴。链接凭据会写入服务器配置，配置保留原有属主和权限。请确保本机的配置访问权限符合你的预期。不要把含凭据的配置或备份提交到仓库。
+选择 **1. 安装或重新配置**，输入配置文件绝对路径、systemd 服务名和完整的 `vless://` 或 `ss://` 链接。服务名默认是 `v2ray.service`，脚本会识别链接类型。配置校验通过后输入 `yes` 应用并重启。安装成功后，管理命令位于 `/usr/local/bin/gg`。
+
+以后在终端输入 `gg`，选择 **2. 更新出口链接**，粘贴新链接并确认。脚本使用已保存的配置路径和服务名，也支持在 VLESS 与 Shadowsocks 之间切换。用普通用户运行 `gg` 时，系统可能会要求 sudo 验证。已使用旧版脚本的用户首次运行新版时，选择 **1** 登记现有配置，并粘贴当前或新的出口链接。
+
+分享链接输入时不回显。管理设置只保存配置路径和服务名。链接凭据写入 V2Ray 配置，配置保留原有属主和权限。请把含凭据的配置和备份留在服务器上。
 
 ## 支持范围
 
