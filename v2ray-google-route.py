@@ -33,6 +33,7 @@ GOOGLE_RULE = {
         "domain:labs.google",
         "domain:notebooklm.google",
         "domain:notebooklm.google.com",
+        "full:notebook.google.com",
         "full:generativelanguage.googleapis.com",
         "full:aiplatform.googleapis.com",
         r"regexp:^[a-z0-9-]+-aiplatform\.googleapis\.com$",
@@ -212,10 +213,14 @@ def merge(config, outbound):
         if tag:
             by_tag[tag] = entry
     old_outbound = next((item for item in outbounds if item.get("tag") == TAG), None)
-    old_rule = next((rule for rule in rules if rule == GOOGLE_RULE), None)
-    if bool(old_outbound) != bool(old_rule):
+    previous_rule = {
+        **GOOGLE_RULE,
+        "domain": [domain for domain in GOOGLE_RULE["domain"] if domain != "full:notebook.google.com"],
+    }
+    managed_rules = [rule for rule in rules if rule in (GOOGLE_RULE, previous_rule)]
+    if len(managed_rules) != int(old_outbound is not None):
         raise SetupError("现有配置已部分占用脚本使用的出口或规则。")
-    remaining = [rule for rule in rules if rule != GOOGLE_RULE]
+    remaining = [rule for rule in rules if rule not in managed_rules]
     block_rules = []
     direct_rules = []
     for rule in remaining:
