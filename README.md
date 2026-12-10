@@ -18,6 +18,10 @@ curl -fsSL https://raw.githubusercontent.com/brian952700/v2ray-google-route/main
 
 确认页会显示配置路径、服务名和出口类型。校验结果、备份位置和重启状态各占一行。需要纯文本显示时，运行 `NO_COLOR=1 gg`。
 
+在菜单选择 **3. 查看服务状态和上次应用结果**，可查看 systemd 当前状态、PID、启动时间，以及 `gg` 上次应用配置的结果。记录从新版首次确认应用时开始保存，包含时间和回滚结果。关掉终端后仍可查看。手动重启服务会影响当前状态，`gg` 的上次应用记录仍对应脚本的那次操作。
+
+已登记过配置的用户，重新下载并运行新版脚本即可更新 `gg` 菜单。升级菜单本身无需重新输入出口链接或重启 V2Ray。
+
 ## 支持范围
 
 - VLESS 支持 TCP 和 WebSocket，可使用 TLS，要求 `encryption=none`。REALITY、Vision、gRPC 和需要跳过 TLS 证书校验的链接超出脚本支持范围。

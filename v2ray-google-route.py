@@ -4,6 +4,7 @@
 
 import base64
 import binascii
+from datetime import datetime
 import fcntl
 import getpass
 import json
@@ -24,6 +25,7 @@ import warnings
 TAG = "google-services-egress"
 COMMAND_PATH = Path("/usr/local/bin/gg")
 STATE_PATH = Path("/var/lib/v2ray-google-route/settings.json")
+RESULT_PATH = STATE_PATH.with_name("last-application.json")
 COMMAND_MARKER = b"#!/usr/bin/python3\n# Managed by v2ray-google-route.\n"
 GOOGLE_RULE = {
     "type": "field",
@@ -291,6 +293,64 @@ def restart(service):
     return True
 
 
+def record_application(path, service, result):
+    data = json.dumps({
+        "path": str(path),
+        "service": service,
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "result": result,
+    }).encode()
+    temporary = write_file(RESULT_PATH, data, None, None, ".gg-result-")
+    try:
+        os.replace(temporary, RESULT_PATH)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def finish_application(path, service, result):
+    try:
+        record_application(path, service, result)
+    except OSError:
+        status("提示", "无法保存最终结果，请以本次终端输出为准。", "33")
+
+
+def show_service_status(target):
+    heading("服务状态与上次应用结果")
+    saved = json.loads(RESULT_PATH.read_bytes()) if RESULT_PATH.exists() else {}
+    path, service = target or (Path(saved.get("path", "/etc/v2ray/config.json")),
+                               saved.get("service", "v2ray.service"))
+    print(f"  服务  {service}\n  配置  {path}\n")
+    result = command([
+        "systemctl", "show", "--no-pager", "-p", "LoadState", "-p", "ActiveState",
+        "-p", "SubState", "-p", "MainPID", "-p", "ActiveEnterTimestamp", "--", service,
+    ])
+    fields = dict(line.split("=", 1) for line in os.fsdecode(result.stdout).splitlines() if "=" in line)
+    if result.returncode or fields.get("LoadState") != "loaded" or not fields.get("ActiveState"):
+        status("当前", "无法读取服务状态，请检查 systemd 服务名。", "33")
+    else:
+        state = fields["ActiveState"]
+        status("当前", f"{state} ({fields.get('SubState') or '未知'})",
+               "32" if state == "active" else "33")
+        pid = fields.get("MainPID")
+        if pid and pid != "0":
+            print(f"  进程 PID  {pid}")
+        if state == "active" and fields.get("ActiveEnterTimestamp"):
+            print(f"  启动时间  {fields['ActiveEnterTimestamp']}")
+    print()
+    if (saved.get("path"), saved.get("service")) != (str(path), service):
+        status("上次应用", "此配置没有 gg 的应用记录。", "33")
+        return
+    messages = {
+        "success": ("新配置的重启和状态检查通过。", "32"),
+        "rolled_back": ("新配置重启或状态检查失败，已恢复原配置，服务已运行。", "33"),
+        "recovery_failed": ("新配置重启或状态检查失败，服务恢复也未通过检查。", "31"),
+        "pending": ("已开始应用，最终结果未记录。", "33"),
+    }
+    message, style = messages.get(saved.get("result"), ("结果未知。", "33"))
+    status("上次应用", message, style)
+    print(f"  记录时间  {saved.get('time', '未知')}")
+
+
 def install(path, service, outbound):
     heading("确认配置")
     print(f"  配置文件  {path}\n  服务名称  {service}")
@@ -320,6 +380,7 @@ def install(path, service, outbound):
             raise SetupError("V2Ray 进程的运行方式已变更，请重新运行脚本。")
         backup = write_file(path, original, None, metadata, ".v2ray-backup-")
         status("备份", str(backup))
+        record_application(path, service, "pending")
         status("重启", f"正在重启 {service} 并检查运行状态…")
         os.replace(candidate, path)
         try:
@@ -333,9 +394,11 @@ def install(path, service, outbound):
                 restored = restart(service)
             except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
                 restored = False
+            finish_application(path, service, "rolled_back" if restored else "recovery_failed")
             if restored:
                 raise SetupError("新配置未成功启动，已恢复原配置且服务正在运行。") from None
             raise SetupError(f"服务恢复检查失败，请检查 systemd。原配置备份位于 {backup}") from None
+        finish_application(path, service, "success")
         status("完成", f"{service} 正在运行。", "32")
         return True
     finally:
@@ -386,18 +449,19 @@ def prepare_manager(script):
     return data
 
 
+def install_manager_file(target, data, mode):
+    temporary = write_file(target, data, None, None, ".gg-install-")
+    try:
+        temporary.chmod(mode)
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def save_manager(script_data, path, service):
-    files = [
-        (COMMAND_PATH, script_data, 0o755),
-        (STATE_PATH, (json.dumps({"path": str(path), "service": service}) + "\n").encode(), 0o600),
-    ]
-    for target, data, mode in files:
-        temporary = write_file(target, data, None, None, ".gg-install-")
-        try:
-            temporary.chmod(mode)
-            os.replace(temporary, target)
-        finally:
-            temporary.unlink(missing_ok=True)
+    install_manager_file(COMMAND_PATH, script_data, 0o755)
+    settings = json.dumps({"path": str(path), "service": service}) + "\n"
+    install_manager_file(STATE_PATH, settings.encode(), 0o600)
     status("完成", "以后在终端输入 gg 打开管理菜单。", "32")
 
 
@@ -406,6 +470,9 @@ def menu(script, script_data):
     if STATE_PATH.exists():
         settings = json.loads(STATE_PATH.read_bytes())
         target = (Path(settings["path"]), settings["service"])
+        if script != COMMAND_PATH:
+            install_manager_file(COMMAND_PATH, script_data, 0o755)
+            status("完成", "gg 菜单已更新。", "32")
     while True:
         heading("V2Ray · Google 分流管理")
         if target:
@@ -416,6 +483,7 @@ def menu(script, script_data):
         print()
         print(f"  {color('1', '1;36')}  安装或重新配置")
         print(f"  {color('2', '1;36')}  更新出口链接")
+        print(f"  {color('3', '1;36')}  查看服务状态和上次应用结果")
         print(f"  {color('0', '1;36')}  退出\n")
         choice = prompt("请选择")
         try:
@@ -430,12 +498,14 @@ def menu(script, script_data):
             elif choice == "2" and target:
                 heading("更新出口链接")
                 path, service = target
-                if install(path, service, prompt_outbound()) and script != COMMAND_PATH:
-                    save_manager(script_data, path, service)
+                install(path, service, prompt_outbound())
+            elif choice == "3":
+                show_service_status(target)
+                prompt("按回车返回主菜单")
             elif choice == "2":
                 status("提示", "请先选择 1 完成安装。", "33")
             else:
-                status("提示", "请输入 0、1 或 2。", "33")
+                status("提示", "请输入 0、1、2 或 3。", "33")
         except SetupError as error:
             status("错误", str(error), "31")
         except (OSError, ValueError, subprocess.SubprocessError, getpass.GetPassWarning) as error:
