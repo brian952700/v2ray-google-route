@@ -16,6 +16,8 @@ curl -fsSL https://raw.githubusercontent.com/brian952700/v2ray-google-route/main
 
 分享链接输入时不回显。管理设置只保存配置路径和服务名。链接凭据写入 V2Ray 配置，配置保留原有属主和权限。请把含凭据的配置和备份留在服务器上。
 
+确认页会显示配置路径、服务名和出口类型。校验结果、备份位置和重启状态各占一行。需要纯文本显示时，运行 `NO_COLOR=1 gg`。
+
 ## 支持范围
 
 - VLESS 支持 TCP 和 WebSocket，可使用 TLS，要求 `encryption=none`。REALITY、Vision、gRPC 和需要跳过 TLS 证书校验的链接超出脚本支持范围。

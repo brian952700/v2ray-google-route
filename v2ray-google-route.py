@@ -59,6 +59,28 @@ class SetupError(Exception):
     pass
 
 
+def color(text, style):
+    if (sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+            and "NO_COLOR" not in os.environ):
+        return f"\033[{style}m{text}\033[0m"
+    return text
+
+
+def heading(title):
+    print()
+    print(color(title, "1;36"))
+    print(color("━" * 30, "36"))
+
+
+def status(label, message, style="36"):
+    print(f"  {color(label, style)}  {message}", flush=True)
+
+
+def prompt(label, default=None):
+    suffix = f" [{default}]" if default is not None else ""
+    return input(f"  {color(label, '1;36')}{suffix}：").strip() or default or ""
+
+
 def base64_text(value):
     try:
         return base64.b64decode(
@@ -270,6 +292,11 @@ def restart(service):
 
 
 def install(path, service, outbound):
+    heading("确认配置")
+    print(f"  配置文件  {path}\n  服务名称  {service}")
+    protocol = {"vless": "VLESS", "shadowsocks": "Shadowsocks"}[outbound["protocol"]]
+    print(f"  出口类型  {protocol}\n")
+    status("校验", "正在检查服务和 V2Ray 配置…")
     core, cwd, env = service_core(service, path)
     metadata = path.stat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
@@ -281,16 +308,19 @@ def install(path, service, outbound):
     candidate = write_file(path, data, path, metadata, ".v2ray-candidate-")
     try:
         validate(path, candidate, core, cwd, env)
-        print("配置校验通过。应用将重启 V2Ray，现有连接可能短暂中断。")
-        if input("确认应用并重启？输入 yes 继续 [默认取消]：").strip().lower() != "yes":
-            print("已取消。")
+        status("通过", "原配置和新配置均通过 V2Ray 校验。", "32")
+        status("提示", "重启 V2Ray 时，现有连接可能短暂中断。", "33")
+        print()
+        if prompt("输入 yes 应用并重启", "回车取消").lower() != "yes":
+            status("取消", "已返回管理菜单。", "33")
             return False
         if path.stat().st_ino != metadata.st_ino or path.read_bytes() != original:
             raise SetupError("配置文件已被其它程序修改，请重新运行脚本。")
         if service_core(service, path)[:2] != (core, cwd):
             raise SetupError("V2Ray 进程的运行方式已变更，请重新运行脚本。")
         backup = write_file(path, original, None, metadata, ".v2ray-backup-")
-        print(f"原配置备份位于 {backup}", flush=True)
+        status("备份", str(backup))
+        status("重启", f"正在重启 {service} 并检查运行状态…")
         os.replace(candidate, path)
         try:
             if not restart(service):
@@ -306,7 +336,7 @@ def install(path, service, outbound):
             if restored:
                 raise SetupError("新配置未成功启动，已恢复原配置且服务正在运行。") from None
             raise SetupError(f"服务恢复检查失败，请检查 systemd。原配置备份位于 {backup}") from None
-        print(f"{service} 正在运行。请使用现有 VMess 客户端验证目标网站。")
+        status("完成", f"{service} 正在运行。", "32")
         return True
     finally:
         candidate.unlink(missing_ok=True)
@@ -314,11 +344,11 @@ def install(path, service, outbound):
 
 def prompt_target():
     default_path = "/etc/v2ray/config.json"
-    raw_path = Path(input(f"V2Ray 配置文件的绝对路径 [{default_path}]：").strip() or default_path)
+    raw_path = Path(prompt("配置文件绝对路径", default_path))
     if not raw_path.is_absolute():
         raise SetupError("请使用绝对路径。")
     path = raw_path.resolve(strict=True)
-    service = input("systemd 服务名 [v2ray.service]：").strip() or "v2ray.service"
+    service = prompt("systemd 服务名", "v2ray.service")
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*", service):
         raise SetupError("systemd 服务名格式无效。")
     if not service.endswith(".service"):
@@ -327,9 +357,11 @@ def prompt_target():
 
 
 def prompt_outbound():
+    print()
+    status("出口", "支持 vless:// 和 ss://，粘贴后按回车。")
     with warnings.catch_warnings():
         warnings.simplefilter("error", getpass.GetPassWarning)
-        link = getpass.getpass("粘贴 vless:// 或 ss:// 出口链接（输入不回显）：").strip()
+        link = getpass.getpass("  出口链接（输入不回显）：").strip()
     protocol = link.partition("://")[0]
     if protocol not in {"vless", "ss"}:
         raise SetupError("请粘贴以 vless:// 或 ss:// 开头的完整出口链接。")
@@ -366,7 +398,7 @@ def save_manager(script_data, path, service):
             os.replace(temporary, target)
         finally:
             temporary.unlink(missing_ok=True)
-    print("管理菜单已安装。以后在终端输入 gg 即可打开。")
+    status("完成", "以后在终端输入 gg 打开管理菜单。", "32")
 
 
 def menu(script, script_data):
@@ -375,32 +407,39 @@ def menu(script, script_data):
         settings = json.loads(STATE_PATH.read_bytes())
         target = (Path(settings["path"]), settings["service"])
     while True:
-        print("\nV2Ray Google 分流管理")
+        heading("V2Ray · Google 分流管理")
         if target:
             path, service = target
-            print(f"服务：{service}\n配置：{path}")
-        print("1. 安装或重新配置\n2. 更新出口链接\n0. 退出")
-        choice = input("请选择：").strip()
+            print(f"  服务  {service}\n  配置  {path}")
+        else:
+            print("  尚未登记 V2Ray 配置")
+        print()
+        print(f"  {color('1', '1;36')}  安装或重新配置")
+        print(f"  {color('2', '1;36')}  更新出口链接")
+        print(f"  {color('0', '1;36')}  退出\n")
+        choice = prompt("请选择")
         try:
             if choice == "0":
                 return
             if choice == "1":
+                heading("安装或重新配置")
                 path, service = prompt_target()
                 if install(path, service, prompt_outbound()):
                     save_manager(script_data, path, service)
                     target = (path, service)
             elif choice == "2" and target:
+                heading("更新出口链接")
                 path, service = target
                 if install(path, service, prompt_outbound()) and script != COMMAND_PATH:
                     save_manager(script_data, path, service)
             elif choice == "2":
-                print("请先选择 1 完成安装。")
+                status("提示", "请先选择 1 完成安装。", "33")
             else:
-                print("请输入 0、1 或 2。")
+                status("提示", "请输入 0、1 或 2。", "33")
         except SetupError as error:
-            print(error)
+            status("错误", str(error), "31")
         except (OSError, ValueError, subprocess.SubprocessError, getpass.GetPassWarning) as error:
-            print(f"操作失败（{type(error).__name__}）。请检查文件路径、JSON 格式与服务状态。")
+            status("错误", f"操作失败（{type(error).__name__}）。请检查文件路径、JSON 格式与服务状态。", "31")
 
 
 def main():
