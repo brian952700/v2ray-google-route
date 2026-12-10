@@ -12,6 +12,8 @@ curl -fsSL https://raw.githubusercontent.com/brian952700/v2ray-google-route/main
 
 选择 **1. 安装或重新配置**，输入配置文件绝对路径、systemd 服务名和完整的 `vless://` 或 `ss://` 链接。配置路径默认是 `/etc/v2ray/config.json`，服务名默认是 `v2ray.service`，按回车即可采用默认值。脚本会识别链接类型。配置校验通过后输入 `yes` 应用并重启。安装成功后，管理命令位于 `/usr/local/bin/gg`。
 
+首次接管一份配置时，脚本会检查 `routing.rules` 并显示已有规则条数。确认应用后，会先备份完整配置，再以 gg 的规则替换原规则。此操作会移除原规则列表中的代理、拦截及 API 路由。后续更新已由 gg 管理的配置时沿用现有合并流程。
+
 以后在 root 终端输入 `gg`，选择 **2. 更新出口链接**，粘贴新链接并确认。脚本使用已保存的配置路径和服务名，也支持在 VLESS 与 Shadowsocks 之间切换。已使用旧版脚本的用户首次运行新版时，选择 **1** 登记现有配置，并粘贴当前或新的出口链接。
 
 分享链接输入时不回显。管理设置只保存配置路径和服务名。链接凭据写入 V2Ray 配置，配置保留原有属主和权限。请把含凭据的配置和备份留在服务器上。
@@ -39,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/brian952700/v2ray-google-route/main
 - VLESS 支持 TCP 和 WebSocket，可使用 TLS，要求 `encryption=none`。REALITY、Vision、gRPC 和需要跳过 TLS 证书校验的链接超出脚本支持范围。
 - Shadowsocks 支持无 SIP003 插件的标准 `ss://` 分享链接，支持 AES-128-GCM、AES-256-GCM 和 ChaCha20-IETF-Poly1305。
 - Gemini、AI Studio、部分 Google AI API、NotebookLM、Google 学术、Antigravity，以及 Google 登录和账号管理的指定域名走新出口。账号相关规则覆盖 `accounts.google.com`、`myaccount.google.com` 和 `oauth2.googleapis.com`。分流要求 V2Ray 收到目标域名，或已有流量识别配置能取得域名。
-- 默认出口为本机直连。现有拦截规则优先，现有直连规则排在新规则之后。若发现规则指向其它代理、负载均衡或未知出口，脚本会停止并提示冲突。
+- 默认出口为本机直连。更新已由 gg 管理的配置时，已有拦截规则优先，已有直连规则排在 gg 规则之后。若发现其它代理、负载均衡或未知出口的规则，脚本会停止并提示冲突。
 - 脚本核对运行中的服务使用了所输配置，校验原配置和新配置。输入 `yes` 后才备份、替换和重启。新配置启动失败时会恢复旧配置并尝试重启。备份路径会显示在终端。
 
 服务显示运行后，请通过现有 VMess 客户端分别访问目标服务和普通网站，确认实际连通性。

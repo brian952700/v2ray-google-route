@@ -539,7 +539,7 @@ def show_service_status(target):
     print(f"  记录时间  {saved.get('time', '未知')}")
 
 
-def install(path, service, outbound, failover=None):
+def install(path, service, outbound, failover=None, *, first_install=False):
     heading("确认配置")
     print(f"  配置文件  {path}\n  服务名称  {service}")
     core, cwd, env = service_core(service, path)
@@ -548,11 +548,17 @@ def install(path, service, outbound, failover=None):
         raise SetupError("配置必须是普通文件，且不能有多个硬链接。")
     original = path.read_bytes()
     config = json.loads(original)
+    existing_outbound = next((item for item in config.get("outbounds", [])
+                              if item.get("tag") == TAG), None)
     if outbound is None:
-        outbound = next((item for item in config.get("outbounds", [])
-                         if item.get("tag") == TAG), None)
+        outbound = existing_outbound
         if outbound is None:
             raise SetupError("请先通过菜单安装分流出口。")
+    if first_install and existing_outbound is None:
+        rules = config.get("routing", {}).get("rules", [])
+        if rules:
+            status("旧规则", f"检测到 {len(rules)} 条 routing.rules。确认后将全部替换，原配置会先备份。", "33")
+            config["routing"]["rules"] = []
     merge(config, outbound, failover)
     protocol = {"vless": "VLESS", "shadowsocks": "Shadowsocks"}[outbound["protocol"]]
     fallback_label = "开启" if FAILOVER_RULE in config["routing"]["rules"] else "关闭"
@@ -690,7 +696,7 @@ def menu(script, script_data):
             if choice == "1":
                 heading("安装或重新配置")
                 path, service = prompt_target()
-                if install(path, service, prompt_outbound()):
+                if install(path, service, prompt_outbound(), first_install=True):
                     save_manager(script_data, path, service)
                     target = (path, service)
             elif choice == "2" and target:
