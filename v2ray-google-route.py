@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""Interactively configure Google service routing on a V2Fly systemd server."""
+
+import base64
+import binascii
+import fcntl
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from urllib.parse import parse_qsl, unquote, urlsplit
+from uuid import UUID
+import warnings
+
+
+TAG = "google-services-egress"
+GOOGLE_RULE = {
+    "type": "field",
+    "domain": [
+        "domain:gemini.google.com",
+        "domain:bard.google.com",
+        "domain:aistudio.google.com",
+        "domain:ai.google.dev",
+        "domain:gemini.google",
+        "domain:deepmind.google",
+        "domain:labs.google",
+        "domain:notebooklm.google",
+        "domain:notebooklm.google.com",
+        "full:generativelanguage.googleapis.com",
+        "full:aiplatform.googleapis.com",
+        r"regexp:^[a-z0-9-]+-aiplatform\.googleapis\.com$",
+        "domain:antigravity.google",
+        "full:cloudcode-pa.googleapis.com",
+        "full:daily-cloudcode-pa.googleapis.com",
+        "full:autopush-cloudcode-pa.googleapis.com",
+        "domain:scholar.googleusercontent.com",
+        r"regexp:^scholar\.google\.(com|[a-z]{2}|(com|co)\.[a-z]{2})$",
+    ],
+    "outboundTag": TAG,
+}
+SS_METHODS = {
+    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+}
+
+
+class SetupError(Exception):
+    pass
+
+
+def base64_text(value):
+    try:
+        return base64.b64decode(
+            value + "=" * (-len(value) % 4), altchars=b"-_", validate=True
+        ).decode("utf-8")
+    except (ValueError, binascii.Error):
+        raise SetupError("Shadowsocks 链接的 Base64 编码无效。") from None
+
+
+def endpoint(parts):
+    if not parts.hostname or not parts.port or re.search(r"[\s%]", parts.hostname):
+        raise SetupError("出口链接必须包含有效的主机和端口。")
+    return parts.hostname, parts.port
+
+
+def parse_outbound(link, protocol):
+    if not link.startswith(protocol + "://"):
+        raise SetupError("链接前缀与选择的类型不一致。")
+    try:
+        if protocol == "ss":
+            payload = link[5:].split("#", 1)[0]
+            if "?" in payload:
+                payload, query = payload.split("?", 1)
+                if query:
+                    raise SetupError("此脚本支持无插件的标准 Shadowsocks 链接。")
+            if "@" not in payload:
+                payload = base64_text(unquote(payload))
+            credentials, host = payload.rsplit("@", 1)
+            host_parts = urlsplit("//" + host)
+            if host_parts.path not in {"", "/"} or host_parts.username is not None:
+                raise SetupError("Shadowsocks 链接的地址格式无效。")
+            address, port = endpoint(host_parts)
+            credentials = unquote(credentials)
+            if ":" not in credentials:
+                credentials = base64_text(credentials)
+            method, password = credentials.split(":", 1)
+            if method not in SS_METHODS or not password:
+                raise SetupError("需要 AES-128-GCM、AES-256-GCM 或 ChaCha20-IETF-Poly1305 和非空密码。")
+            return {
+                "tag": TAG, "protocol": "shadowsocks",
+                "settings": {"servers": [
+                    {"address": address, "port": port, "method": method, "password": password},
+                ]},
+            }
+
+        parts = urlsplit(link)
+        address, port = endpoint(parts)
+        pairs = parse_qsl(parts.query, keep_blank_values=True, strict_parsing=True)
+        options = dict(pairs)
+        supported = {"encryption", "type", "security", "sni", "alpn", "host",
+                     "path", "headerType", "flow", "allowInsecure"}
+        if len(pairs) != len(options) or options.keys() - supported:
+            raise SetupError("VLESS 链接包含重复参数或当前脚本不支持的参数。")
+        network = options.get("type", "tcp")
+        security = options.get("security", "none")
+        if (network not in {"tcp", "ws"} or security not in {"tls", "none"}
+                or options.get("encryption", "none") != "none"
+                or options.get("headerType", "none") != "none"
+                or options.get("flow")
+                or options.get("allowInsecure", "0").lower() not in {"0", "false", ""}):
+            raise SetupError("仅支持常规 VLESS TCP 或 WS，可配 TLS。REALITY、Vision 和跳过证书校验均不支持。")
+        if parts.password is not None or parts.path not in {"", "/"}:
+            raise SetupError("VLESS 链接格式无效。")
+        if network != "ws" and {"path", "host"} & options.keys():
+            raise SetupError("VLESS 的 path 和 host 参数要求 WS 传输。")
+        if security != "tls" and {"sni", "alpn"} & options.keys():
+            raise SetupError("VLESS 的 sni 和 alpn 参数要求 TLS。")
+        stream = {"network": network, "security": security}
+        if network == "ws":
+            stream["wsSettings"] = {"path": options.get("path") or "/"}
+            if options.get("host"):
+                stream["wsSettings"]["headers"] = {"Host": options["host"]}
+        if security == "tls":
+            stream["tlsSettings"] = {"serverName": options.get("sni") or address}
+            if options.get("alpn"):
+                stream["tlsSettings"]["alpn"] = options["alpn"].split(",")
+        return {
+            "tag": TAG, "protocol": "vless", "streamSettings": stream,
+            "settings": {"vnext": [{
+                "address": address, "port": port,
+                "users": [{"id": str(UUID(unquote(parts.username or ""))), "encryption": "none"}],
+            }]},
+        }
+    except (ValueError, AttributeError):
+        raise SetupError("出口链接格式无效。请检查 UUID、地址和端口。") from None
+
+
+def command(args, **kwargs):
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=120, check=False, **kwargs)
+
+
+def service_core(service, path):
+    result = command(["systemctl", "show", "-p", "MainPID", "--value", service])
+    pid = result.stdout.strip()
+    if result.returncode or not pid.isdigit() or int(pid) <= 0:
+        raise SetupError("指定服务必须正在运行，才能核对它实际加载的配置。")
+    process = Path("/proc") / pid.decode()
+    args = os.fsdecode((process / "cmdline").read_bytes()).rstrip("\0").split("\0")
+    core = (process / "exe").resolve(strict=True)
+    cwd = (process / "cwd").resolve(strict=True)
+    flags = args[1:]
+    if (core.name != "v2ray" or any(
+        arg.partition("=")[0].lstrip("-") in {"d", "confdir", "configdir"}
+        for arg in flags if arg.startswith("-")
+    )):
+        raise SetupError("需要由 v2ray 直接运行并通过单文件加载配置的 systemd 服务。")
+    config_paths = []
+    for index, arg in enumerate(flags):
+        flag, separator, value = arg.partition("=")
+        if flag.lstrip("-") in {"c", "config"} and flag.startswith("-"):
+            config_paths.append((cwd / (value if separator else flags[index + 1])).resolve())
+        if flag.lstrip("-") in {"format"} and flag.startswith("-"):
+            if (value if separator else flags[index + 1]).lower() != "json":
+                raise SetupError("此脚本支持 V2Ray 的传统 JSON 配置格式。")
+    if config_paths != [path]:
+        raise SetupError("配置路径必须与该服务进程显式加载的唯一配置文件一致。")
+    env = os.environ.copy()
+    for entry in (process / "environ").read_bytes().split(b"\0"):
+        key, _, value = os.fsdecode(entry).partition("=")
+        if key in {"V2RAY_LOCATION_ASSET", "v2ray.location.asset",
+                   "V2RAY_LOCATION_CONFIG", "v2ray.location.config"}:
+            env[key] = value
+    return str(core), cwd, env
+
+
+def validate(path, candidate, core, cwd, env):
+    for flags in (["test", "-format", "json", "-c"], ["-test", "-format", "json", "-config"]):
+        if command([core, *flags, str(path)], cwd=cwd, env=env).returncode == 0:
+            if command([core, *flags, str(candidate)], cwd=cwd, env=env).returncode:
+                raise SetupError("V2Ray 未通过新配置校验。请检查内核版本和出口传输兼容性。")
+            return
+    raise SetupError("V2Ray 未通过原配置校验，或此版本的校验命令不受支持。")
+
+
+def is_direct(outbound):
+    return (outbound.get("protocol") == "freedom"
+            and not (outbound.get("settings") or {}).get("redirect")
+            and not outbound.get("proxySettings")
+            and not (outbound.get("streamSettings") or {}).get("sockopt", {}).get("dialerProxy"))
+
+
+def merge(config, outbound):
+    outbounds = config.get("outbounds")
+    if not isinstance(outbounds, list) or not any(
+        item.get("protocol") == "vmess" for item in config.get("inbounds", [])
+    ):
+        raise SetupError("需要包含 VMess 入站和 outbounds 数组的传统 JSON 配置。")
+    routing = config.setdefault("routing", {})
+    rules = routing.setdefault("rules", [])
+    by_tag = {}
+    for entry in outbounds:
+        tag = entry.get("tag")
+        if tag and tag in by_tag:
+            raise SetupError("现有配置有重复的出口标签。")
+        if tag:
+            by_tag[tag] = entry
+    old_outbound = next((item for item in outbounds if item.get("tag") == TAG), None)
+    old_rule = next((rule for rule in rules if rule == GOOGLE_RULE), None)
+    if bool(old_outbound) != bool(old_rule):
+        raise SetupError("现有配置已部分占用脚本使用的出口或规则。")
+    remaining = [rule for rule in rules if rule != GOOGLE_RULE]
+    block_rules = []
+    direct_rules = []
+    for rule in remaining:
+        target = by_tag.get(rule.get("outboundTag"), {})
+        blocks = target.get("protocol") == "blackhole"
+        if rule.get("balancerTag") or not (blocks or is_direct(target)):
+            raise SetupError("已有规则指向其它代理、负载均衡或未知出口，需先处理规则冲突。")
+        (block_rules if blocks else direct_rules).append(rule)
+
+    freedom = next((item for item in outbounds if is_direct(item)), None)
+    if freedom is None:
+        freedom = {"protocol": "freedom", "settings": {}}
+    config["outbounds"] = [freedom] + [
+        item for item in outbounds if item is not freedom and item is not old_outbound
+    ] + [outbound]
+    routing["rules"] = block_rules + [GOOGLE_RULE] + direct_rules
+
+
+def write_file(path, data, source, metadata, prefix):
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=prefix, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(data)
+            stream.flush()
+            if source:
+                os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
+                shutil.copystat(source, temporary)
+            os.fsync(stream.fileno())
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+    return temporary
+
+
+def restart(service):
+    if command(["systemctl", "restart", service]).returncode:
+        return False
+    for _ in range(3):
+        time.sleep(1)
+        if command(["systemctl", "is-active", "--quiet", service]).returncode:
+            return False
+    return True
+
+
+def install(path, service, outbound):
+    core, cwd, env = service_core(service, path)
+    metadata = path.stat()
+    if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
+        raise SetupError("配置必须是普通文件，且不能有多个硬链接。")
+    original = path.read_bytes()
+    config = json.loads(original)
+    merge(config, outbound)
+    data = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()
+    candidate = write_file(path, data, path, metadata, ".v2ray-candidate-")
+    try:
+        validate(path, candidate, core, cwd, env)
+        print("配置校验通过。应用将重启 V2Ray，现有连接可能短暂中断。")
+        if input("确认应用并重启？输入 yes 继续 [默认取消]：").strip().lower() != "yes":
+            print("已取消。")
+            return
+        if path.stat().st_ino != metadata.st_ino or path.read_bytes() != original:
+            raise SetupError("配置文件已被其它程序修改，请重新运行脚本。")
+        if service_core(service, path)[:2] != (core, cwd):
+            raise SetupError("V2Ray 进程的运行方式已变更，请重新运行脚本。")
+        backup = write_file(path, original, None, metadata, ".v2ray-backup-")
+        print(f"原配置备份位于 {backup}", flush=True)
+        os.replace(candidate, path)
+        try:
+            if not restart(service):
+                raise SetupError("服务重启或状态检查失败。")
+            service_core(service, path)
+        except BaseException:
+            try:
+                restore = write_file(path, original, path, metadata, ".v2ray-restore-")
+                os.replace(restore, path)
+                restored = restart(service)
+            except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
+                restored = False
+            if restored:
+                raise SetupError("新配置未成功启动，已恢复原配置且服务正在运行。") from None
+            raise SetupError(f"服务恢复检查失败，请检查 systemd。原配置备份位于 {backup}") from None
+        print(f"{service} 正在运行。请使用现有 VMess 客户端验证目标网站。")
+    finally:
+        candidate.unlink(missing_ok=True)
+
+
+def main():
+    if os.geteuid() != 0 or not sys.stdin.isatty():
+        raise SetupError("请在 Debian 服务器终端使用 sudo python3 运行此脚本。")
+    raw_path = Path(input("V2Ray 配置文件的绝对路径：").strip())
+    if not raw_path.is_absolute():
+        raise SetupError("请使用绝对路径。")
+    path = raw_path.resolve(strict=True)
+    service = input("systemd 服务名 [v2ray.service]：").strip() or "v2ray.service"
+    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*", service):
+        raise SetupError("systemd 服务名格式无效。")
+    if not service.endswith(".service"):
+        service += ".service"
+    choice = input("出口类型 [1 = VLESS, 2 = Shadowsocks]：").strip().lower()
+    protocol = {"1": "vless", "2": "ss", "vless": "vless", "ss": "ss"}.get(choice)
+    if not protocol:
+        raise SetupError("出口类型请选择 1 或 2。")
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", getpass.GetPassWarning)
+        link = getpass.getpass(f"粘贴 {protocol}:// 出口链接（输入不回显）：").strip()
+    outbound = parse_outbound(link, protocol)
+    with open("/run/lock/v2ray-google-route.lock", "a", opener=private_lock) as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        install(path, service, outbound)
+
+
+def private_lock(path, flags):
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SetupError as error:
+        sys.exit(str(error))
+    except (EOFError, KeyboardInterrupt):
+        sys.exit("已取消。")
+    except BlockingIOError:
+        sys.exit("已有脚本实例正在运行。")
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError,
+            IndexError, getpass.GetPassWarning) as error:
+        sys.exit(f"操作失败（{type(error).__name__}）。请检查文件路径、JSON 格式与服务状态。")
