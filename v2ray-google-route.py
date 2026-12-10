@@ -280,9 +280,8 @@ def merge(config, outbound, failover=None):
     managed_balancers = [item for item in balancers if item.get("tag") == FAILOVER_TAG]
     managed_direct = next((item for item in outbounds if item.get("tag") == FALLBACK_TAG), None)
     if existing_failover:
-        previous_observatory = {**FAILOVER_OBSERVATORY, "probeInterval": "5m"}
         if (managed_balancers != [FAILOVER_BALANCER] or managed_direct != FALLBACK_OUTBOUND
-                or config.get("observatory") not in (FAILOVER_OBSERVATORY, previous_observatory)):
+                or config.get("observatory") != FAILOVER_OBSERVATORY):
             raise SetupError("现有自动直连配置不完整，无法安全更新。")
     elif managed_balancers or managed_direct:
         raise SetupError("配置中已有相同名称的自动直连出口或负载均衡器。")
