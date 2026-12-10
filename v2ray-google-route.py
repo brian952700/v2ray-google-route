@@ -23,6 +23,20 @@ import warnings
 
 
 TAG = "google-services-egress"
+FAILOVER_TAG = "gg-google-failover"
+FALLBACK_TAG = "gg-google-direct-fallback"
+FAILOVER_BALANCER = {
+    "tag": FAILOVER_TAG,
+    "selector": [TAG],
+    "strategy": {"type": "leastPing"},
+    "fallbackTag": FALLBACK_TAG,
+}
+FALLBACK_OUTBOUND = {"tag": FALLBACK_TAG, "protocol": "freedom", "settings": {}}
+FAILOVER_OBSERVATORY = {
+    "subjectSelector": [TAG],
+    "probeURL": "https://www.gstatic.com/generate_204",
+    "probeInterval": "30s",
+}
 COMMAND_PATH = Path("/usr/local/bin/gg")
 STATE_PATH = Path("/var/lib/v2ray-google-route/settings.json")
 RESULT_PATH = STATE_PATH.with_name("last-application.json")
@@ -52,6 +66,7 @@ GOOGLE_RULE = {
     ],
     "outboundTag": TAG,
 }
+FAILOVER_RULE = {"type": "field", "domain": GOOGLE_RULE["domain"], "balancerTag": FAILOVER_TAG}
 SS_METHODS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
 }
@@ -225,7 +240,7 @@ def is_direct(outbound):
             and not (outbound.get("streamSettings") or {}).get("sockopt", {}).get("dialerProxy"))
 
 
-def merge(config, outbound):
+def merge(config, outbound, failover=None):
     outbounds = config.get("outbounds")
     if not isinstance(outbounds, list) or not any(
         item.get("protocol") == "vmess" for item in config.get("inbounds", [])
@@ -233,6 +248,7 @@ def merge(config, outbound):
         raise SetupError("需要包含 VMess 入站和 outbounds 数组的传统 JSON 配置。")
     routing = config.setdefault("routing", {})
     rules = routing.setdefault("rules", [])
+    balancers = routing.get("balancers", [])
     by_tag = {}
     for entry in outbounds:
         tag = entry.get("tag")
@@ -245,26 +261,53 @@ def merge(config, outbound):
         **GOOGLE_RULE,
         "domain": [domain for domain in GOOGLE_RULE["domain"] if domain != "full:notebook.google.com"],
     }
-    managed_rules = [rule for rule in rules if rule in (GOOGLE_RULE, previous_rule)]
+    managed_rules = [rule for rule in rules if rule in (GOOGLE_RULE, previous_rule, FAILOVER_RULE)]
     if len(managed_rules) != int(old_outbound is not None):
         raise SetupError("现有配置已部分占用脚本使用的出口或规则。")
     remaining = [rule for rule in rules if rule not in managed_rules]
+    existing_failover = FAILOVER_RULE in managed_rules
+    managed_balancers = [item for item in balancers if item.get("tag") == FAILOVER_TAG]
+    managed_direct = next((item for item in outbounds if item.get("tag") == FALLBACK_TAG), None)
+    if existing_failover:
+        if (managed_balancers != [FAILOVER_BALANCER] or managed_direct != FALLBACK_OUTBOUND
+                or config.get("observatory") != FAILOVER_OBSERVATORY):
+            raise SetupError("现有自动直连配置不完整，无法安全更新。")
+    elif managed_balancers or managed_direct:
+        raise SetupError("配置中已有相同名称的自动直连出口或负载均衡器。")
+    if failover is None:
+        failover = existing_failover
+    if failover and (any(key in config for key in ("burstObservatory", "multiObservatory"))
+                     or ("observatory" in config and not existing_failover)
+                     or any(tag.startswith(TAG) and tag != TAG for tag in by_tag)):
+        raise SetupError("现有出口标签或健康检查与自动直连功能冲突。")
     block_rules = []
     direct_rules = []
     for rule in remaining:
+        if rule.get("outboundTag") == FALLBACK_TAG:
+            raise SetupError("已有规则引用自动直连的保留出口标签。")
         target = by_tag.get(rule.get("outboundTag"), {})
         blocks = target.get("protocol") == "blackhole"
         if rule.get("balancerTag") or not (blocks or is_direct(target)):
             raise SetupError("已有规则指向其它代理、负载均衡或未知出口，需先处理规则冲突。")
         (block_rules if blocks else direct_rules).append(rule)
 
-    freedom = next((item for item in outbounds if is_direct(item)), None)
+    freedom = next((item for item in outbounds if item is not managed_direct and is_direct(item)), None)
     if freedom is None:
         freedom = {"protocol": "freedom", "settings": {}}
     config["outbounds"] = [freedom] + [
         item for item in outbounds if item is not freedom and item is not old_outbound
+        and item is not managed_direct
     ] + [outbound]
-    routing["rules"] = block_rules + [GOOGLE_RULE] + direct_rules
+    routing["rules"] = block_rules + [FAILOVER_RULE if failover else GOOGLE_RULE] + direct_rules
+    if failover:
+        config["outbounds"].append(FALLBACK_OUTBOUND)
+        routing["balancers"] = [item for item in balancers if item not in managed_balancers] + [FAILOVER_BALANCER]
+        config["observatory"] = FAILOVER_OBSERVATORY
+    elif existing_failover:
+        routing["balancers"] = [item for item in balancers if item not in managed_balancers]
+        if not routing["balancers"]:
+            del routing["balancers"]
+        del config["observatory"]
 
 
 def write_file(path, data, source, metadata, prefix):
@@ -351,19 +394,25 @@ def show_service_status(target):
     print(f"  记录时间  {saved.get('time', '未知')}")
 
 
-def install(path, service, outbound):
+def install(path, service, outbound, failover=None):
     heading("确认配置")
     print(f"  配置文件  {path}\n  服务名称  {service}")
-    protocol = {"vless": "VLESS", "shadowsocks": "Shadowsocks"}[outbound["protocol"]]
-    print(f"  出口类型  {protocol}\n")
-    status("校验", "正在检查服务和 V2Ray 配置…")
     core, cwd, env = service_core(service, path)
     metadata = path.stat()
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
         raise SetupError("配置必须是普通文件，且不能有多个硬链接。")
     original = path.read_bytes()
     config = json.loads(original)
-    merge(config, outbound)
+    if outbound is None:
+        outbound = next((item for item in config.get("outbounds", [])
+                         if item.get("tag") == TAG), None)
+        if outbound is None:
+            raise SetupError("请先通过菜单安装分流出口。")
+    merge(config, outbound, failover)
+    protocol = {"vless": "VLESS", "shadowsocks": "Shadowsocks"}[outbound["protocol"]]
+    fallback_label = "开启" if FAILOVER_RULE in config["routing"]["rules"] else "关闭"
+    print(f"  出口类型  {protocol}\n  故障直连  {fallback_label}\n")
+    status("校验", "正在检查服务和 V2Ray 配置…")
     data = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()
     candidate = write_file(path, data, path, metadata, ".v2ray-candidate-")
     try:
@@ -484,6 +533,7 @@ def menu(script, script_data):
         print(f"  {color('1', '1;36')}  安装或重新配置")
         print(f"  {color('2', '1;36')}  更新出口链接")
         print(f"  {color('3', '1;36')}  查看服务状态和上次应用结果")
+        print(f"  {color('4', '1;36')}  设置出口故障时自动直连")
         print(f"  {color('0', '1;36')}  退出\n")
         choice = prompt("请选择")
         try:
@@ -502,10 +552,18 @@ def menu(script, script_data):
             elif choice == "3":
                 show_service_status(target)
                 prompt("按回车返回主菜单")
-            elif choice == "2":
+            elif choice == "4" and target:
+                heading("设置出口故障时自动直连")
+                print("  1  开启\n  2  关闭\n  0  返回")
+                mode = prompt("请选择", "0")
+                if mode in {"1", "2"}:
+                    install(*target, None, failover=mode == "1")
+                elif mode != "0":
+                    status("提示", "请输入 0、1 或 2。", "33")
+            elif choice in {"2", "4"}:
                 status("提示", "请先选择 1 完成安装。", "33")
             else:
-                status("提示", "请输入 0、1、2 或 3。", "33")
+                status("提示", "请输入 0 到 4。", "33")
         except SetupError as error:
             status("错误", str(error), "31")
         except (OSError, ValueError, subprocess.SubprocessError, getpass.GetPassWarning) as error:
