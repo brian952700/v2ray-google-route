@@ -46,7 +46,7 @@ FALLBACK_OUTBOUND = {"tag": FALLBACK_TAG, "protocol": "freedom", "settings": {}}
 FAILOVER_OBSERVATORY = {
     "subjectSelector": [TAG],
     "probeURL": "https://www.gstatic.com/generate_204",
-    "probeInterval": "5m",
+    "probeInterval": "30s",
 }
 COMMAND_PATH = Path("/usr/local/bin/gg")
 STATE_PATH = Path("/var/lib/v2ray-google-route/settings.json")
@@ -280,7 +280,7 @@ def merge(config, outbound, failover=None):
     managed_balancers = [item for item in balancers if item.get("tag") == FAILOVER_TAG]
     managed_direct = next((item for item in outbounds if item.get("tag") == FALLBACK_TAG), None)
     if existing_failover:
-        previous_observatory = {**FAILOVER_OBSERVATORY, "probeInterval": "30s"}
+        previous_observatory = {**FAILOVER_OBSERVATORY, "probeInterval": "5m"}
         if (managed_balancers != [FAILOVER_BALANCER] or managed_direct != FALLBACK_OUTBOUND
                 or config.get("observatory") not in (FAILOVER_OBSERVATORY, previous_observatory)):
             raise SetupError("现有自动直连配置不完整，无法安全更新。")
