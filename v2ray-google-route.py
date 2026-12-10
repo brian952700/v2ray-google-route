@@ -681,6 +681,7 @@ def menu(script, script_data):
         print(f"  {color('2', '1;36')}  更新出口链接")
         print(f"  {color('3', '1;36')}  查看服务状态和上次应用结果")
         print(f"  {color('4', '1;36')}  设置出口故障时自动直连")
+        print(f"  {color('5', '1;36')}  更新分流规则")
         print(f"  {color('0', '1;36')}  退出\n")
         choice = prompt("请选择")
         try:
@@ -707,10 +708,14 @@ def menu(script, script_data):
                     install(*target, None, failover=mode == "1")
                 elif mode != "0":
                     status("提示", "请输入 0、1 或 2。", "33")
-            elif choice in {"2", "4"}:
+            elif choice == "5" and target:
+                heading("更新分流规则")
+                status("规则", "将应用当前脚本的域名规则，沿用现有出口和故障回退设置。")
+                install(*target, None)
+            elif choice in {"2", "4", "5"}:
                 status("提示", "请先选择 1 完成安装。", "33")
             else:
-                status("提示", "请输入 0 到 4。", "33")
+                status("提示", "请输入 0 到 5。", "33")
         except SetupError as error:
             status("错误", str(error), "31")
         except (OSError, ValueError, subprocess.SubprocessError, getpass.GetPassWarning) as error:
