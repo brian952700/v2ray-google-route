@@ -104,7 +104,7 @@ def color(text, style):
 def heading(title):
     print()
     print(color(title, "1;36"))
-    print(color("━" * 30, "36"))
+    print(color("┄" * 30, "36"))
 
 
 def status(label, message, style="36"):
