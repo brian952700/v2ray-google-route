@@ -52,6 +52,11 @@ COMMAND_PATH = Path("/usr/local/bin/gg")
 STATE_PATH = Path("/var/lib/v2ray-google-route/settings.json")
 RESULT_PATH = STATE_PATH.with_name("last-application.json")
 COMMAND_MARKER = b"#!/usr/bin/python3\n# Managed by v2ray-google-route.\n"
+GOOGLE_ACCOUNT_DOMAINS = [
+    "domain:accounts.google.com",
+    "domain:myaccount.google.com",
+    "full:oauth2.googleapis.com",
+]
 GOOGLE_RULE = {
     "type": "field",
     "domain": [
@@ -74,10 +79,12 @@ GOOGLE_RULE = {
         "full:autopush-cloudcode-pa.googleapis.com",
         "domain:scholar.googleusercontent.com",
         r"regexp:^scholar\.google\.(com|[a-z]{2}|(com|co)\.[a-z]{2})$",
-    ],
+    ] + GOOGLE_ACCOUNT_DOMAINS,
     "outboundTag": TAG,
 }
 FAILOVER_RULE = {"type": "field", "domain": GOOGLE_RULE["domain"], "balancerTag": FAILOVER_TAG}
+PREVIOUS_DOMAINS = [domain for domain in GOOGLE_RULE["domain"] if domain not in GOOGLE_ACCOUNT_DOMAINS]
+PREVIOUS_FAILOVER_RULE = {**FAILOVER_RULE, "domain": PREVIOUS_DOMAINS}
 SS_METHODS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
 }
@@ -268,15 +275,17 @@ def merge(config, outbound, failover=None):
         if tag:
             by_tag[tag] = entry
     old_outbound = next((item for item in outbounds if item.get("tag") == TAG), None)
-    previous_rule = {
+    previous_rule = {**GOOGLE_RULE, "domain": PREVIOUS_DOMAINS}
+    original_rule = {
         **GOOGLE_RULE,
-        "domain": [domain for domain in GOOGLE_RULE["domain"] if domain != "full:notebook.google.com"],
+        "domain": [domain for domain in PREVIOUS_DOMAINS if domain != "full:notebook.google.com"],
     }
-    managed_rules = [rule for rule in rules if rule in (GOOGLE_RULE, previous_rule, FAILOVER_RULE)]
+    known_rules = (GOOGLE_RULE, previous_rule, original_rule, FAILOVER_RULE, PREVIOUS_FAILOVER_RULE)
+    managed_rules = [rule for rule in rules if rule in known_rules]
     if len(managed_rules) != int(old_outbound is not None):
         raise SetupError("现有配置已部分占用脚本使用的出口或规则。")
     remaining = [rule for rule in rules if rule not in managed_rules and rule != STATUS_RULE]
-    existing_failover = FAILOVER_RULE in managed_rules
+    existing_failover = any(rule in managed_rules for rule in (FAILOVER_RULE, PREVIOUS_FAILOVER_RULE))
     managed_balancers = [item for item in balancers if item.get("tag") == FAILOVER_TAG]
     managed_direct = next((item for item in outbounds if item.get("tag") == FALLBACK_TAG), None)
     if existing_failover:
@@ -414,7 +423,7 @@ def read_observation():
 def show_outbound_status(path, state):
     config = json.loads(path.read_bytes())
     rules = config.get("routing", {}).get("rules", [])
-    if FAILOVER_RULE not in rules:
+    if not any(rule in rules for rule in (FAILOVER_RULE, PREVIOUS_FAILOVER_RULE)):
         if GOOGLE_RULE in rules or any(rule.get("outboundTag") == TAG for rule in rules):
             status("出口探测", "自动直连关闭，未启用持续探测。")
             status("新连接", "匹配分流规则时固定使用添加的出口。")

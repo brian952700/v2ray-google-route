@@ -36,7 +36,7 @@ curl -fsSL https://raw.githubusercontent.com/brian952700/v2ray-google-route/main
 
 - VLESS 支持 TCP 和 WebSocket，可使用 TLS，要求 `encryption=none`。REALITY、Vision、gRPC 和需要跳过 TLS 证书校验的链接超出脚本支持范围。
 - Shadowsocks 支持无 SIP003 插件的标准 `ss://` 分享链接，支持 AES-128-GCM、AES-256-GCM 和 ChaCha20-IETF-Poly1305。
-- Gemini、AI Studio、部分 Google AI API、NotebookLM、Google 学术和 Antigravity 的指定域名走新出口。规则清单位于脚本开头的 `GOOGLE_RULE`。共享登录域名仍可直连。分流要求 V2Ray 收到目标域名，或已有流量识别配置能取得域名。
+- Gemini、AI Studio、部分 Google AI API、NotebookLM、Google 学术、Antigravity，以及 Google 登录和账号管理的指定域名走新出口。账号相关规则覆盖 `accounts.google.com`、`myaccount.google.com` 和 `oauth2.googleapis.com`。分流要求 V2Ray 收到目标域名，或已有流量识别配置能取得域名。
 - 默认出口为本机直连。现有拦截规则优先，现有直连规则排在新规则之后。若发现规则指向其它代理、负载均衡或未知出口，脚本会停止并提示冲突。
 - 脚本核对运行中的服务使用了所输配置，校验原配置和新配置。输入 `yes` 后才备份、替换和重启。新配置启动失败时会恢复旧配置并尝试重启。备份路径会显示在终端。
 
