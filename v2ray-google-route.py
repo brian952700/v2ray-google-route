@@ -25,6 +25,17 @@ import warnings
 TAG = "google-services-egress"
 FAILOVER_TAG = "gg-google-failover"
 FALLBACK_TAG = "gg-google-direct-fallback"
+STATUS_SOCKET = Path("/var/lib/v2ray-gg-observatory/status.sock")
+STATUS_API = {"tag": "gg-observatory-api", "services": ["ObservatoryService"]}
+STATUS_INBOUND = {
+    "tag": "gg-observatory-in",
+    "listen": f"{STATUS_SOCKET},0600",
+    "protocol": "dokodemo-door",
+    "settings": {"address": "127.0.0.1", "port": 1, "network": "tcp"},
+}
+STATUS_RULE = {
+    "type": "field", "inboundTag": [STATUS_INBOUND["tag"]], "outboundTag": STATUS_API["tag"],
+}
 FAILOVER_BALANCER = {
     "tag": FAILOVER_TAG,
     "selector": [TAG],
@@ -264,7 +275,7 @@ def merge(config, outbound, failover=None):
     managed_rules = [rule for rule in rules if rule in (GOOGLE_RULE, previous_rule, FAILOVER_RULE)]
     if len(managed_rules) != int(old_outbound is not None):
         raise SetupError("现有配置已部分占用脚本使用的出口或规则。")
-    remaining = [rule for rule in rules if rule not in managed_rules]
+    remaining = [rule for rule in rules if rule not in managed_rules and rule != STATUS_RULE]
     existing_failover = FAILOVER_RULE in managed_rules
     managed_balancers = [item for item in balancers if item.get("tag") == FAILOVER_TAG]
     managed_direct = next((item for item in outbounds if item.get("tag") == FALLBACK_TAG), None)
@@ -276,6 +287,7 @@ def merge(config, outbound, failover=None):
         raise SetupError("配置中已有相同名称的自动直连出口或负载均衡器。")
     if failover is None:
         failover = existing_failover
+    configure_status_api(config, rules, failover)
     if failover and (any(key in config for key in ("burstObservatory", "multiObservatory"))
                      or ("observatory" in config and not existing_failover)
                      or any(tag.startswith(TAG) and tag != TAG for tag in by_tag)):
@@ -298,7 +310,9 @@ def merge(config, outbound, failover=None):
         item for item in outbounds if item is not freedom and item is not old_outbound
         and item is not managed_direct
     ] + [outbound]
-    routing["rules"] = block_rules + [FAILOVER_RULE if failover else GOOGLE_RULE] + direct_rules
+    routing["rules"] = ([STATUS_RULE] if failover else []) + block_rules + [
+        FAILOVER_RULE if failover else GOOGLE_RULE
+    ] + direct_rules
     if failover:
         config["outbounds"].append(FALLBACK_OUTBOUND)
         routing["balancers"] = [item for item in balancers if item not in managed_balancers] + [FAILOVER_BALANCER]
@@ -308,6 +322,122 @@ def merge(config, outbound, failover=None):
         if not routing["balancers"]:
             del routing["balancers"]
         del config["observatory"]
+
+
+def configure_status_api(config, rules, enabled):
+    inbounds = config["inbounds"]
+    matches = [item for item in inbounds if item.get("tag") == STATUS_INBOUND["tag"]]
+    status_rules = [rule for rule in rules if rule == STATUS_RULE]
+    current_api = config.get("api")
+    managed = current_api == STATUS_API and matches == [STATUS_INBOUND] and status_rules == [STATUS_RULE]
+    if (matches or status_rules or (current_api or {}).get("tag") == STATUS_API["tag"]) and not managed:
+        raise SetupError("现有配置占用了 gg 出口状态接口的保留标签。")
+    if enabled:
+        if current_api is not None and not managed:
+            raise SetupError("已有独立的 V2Ray API 配置，无法自动添加 gg 出口状态接口。")
+        if not managed:
+            inbounds.append(STATUS_INBOUND)
+            config["api"] = STATUS_API
+    elif managed:
+        inbounds.remove(STATUS_INBOUND)
+        del config["api"]
+
+
+def prepare_status_socket(service):
+    result = command(["systemctl", "show", "-p", "MainPID", "--value", "--", service])
+    pid = result.stdout.strip().decode()
+    if result.returncode or not pid.isdigit() or int(pid) <= 0:
+        raise SetupError("无法确认 V2Ray 进程身份。")
+    owner = (Path("/proc") / pid).stat().st_uid
+    directory = STATUS_SOCKET.parent
+    try:
+        directory.mkdir(mode=0o700)
+    except FileExistsError:
+        pass
+    else:
+        os.chown(directory, owner, -1)
+    metadata = directory.lstat()
+    if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != owner or stat.S_IMODE(metadata.st_mode) != 0o700:
+        raise SetupError(f"出口状态目录的属主或权限不匹配：{directory}")
+
+
+def protobuf_varint(data, offset):
+    value = 0
+    for shift in range(0, 70, 7):
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value, offset
+    raise ValueError("Invalid protobuf varint")
+
+
+def protobuf_fields(data):
+    offset = 0
+    while offset < len(data):
+        key, offset = protobuf_varint(data, offset)
+        value, offset = protobuf_varint(data, offset)
+        if key & 7 == 0:
+            yield key >> 3, value
+        elif key & 7 == 2 and value <= len(data) - offset:
+            yield key >> 3, data[offset:offset + value]
+            offset += value
+        else:
+            raise ValueError("Invalid observatory response")
+
+
+def read_observation():
+    method = "/v2ray.core.app.observatory.command.ObservatoryService/GetOutboundStatus"
+    args = [
+        "curl", "-fsS", "--noproxy", "*", "--max-time", "3", "--http2-prior-knowledge",
+        "--unix-socket", str(STATUS_SOCKET), "-H", "Content-Type: application/grpc",
+        "-H", "TE: trailers", "--data-binary", "@-", "http://localhost" + method,
+    ]
+    try:
+        if not stat.S_ISSOCK(STATUS_SOCKET.lstat().st_mode):
+            raise ValueError("Not a local socket")
+        result = command(args, input=b"\0" * 5)
+        data = result.stdout
+        if result.returncode or len(data) < 5 or data[0] != 0 or int.from_bytes(data[1:5], "big") != len(data) - 5:
+            raise ValueError("Invalid gRPC response")
+        report = dict(protobuf_fields(data[5:]))[1]
+        for key, outbound in protobuf_fields(report):
+            if key == 1:
+                fields = dict(protobuf_fields(outbound))
+                if fields.get(4) == TAG.encode():
+                    return bool(fields.get(1, 0)), fields.get(2, 0), fields.get(6)
+    except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError):
+        raise SetupError("无法读取内核探测状态。请检查本机 curl 是否支持 HTTP/2，以及 V2Ray 状态接口是否已启动。") from None
+    return None
+
+
+def show_outbound_status(path, state):
+    config = json.loads(path.read_bytes())
+    rules = config.get("routing", {}).get("rules", [])
+    if FAILOVER_RULE not in rules:
+        if GOOGLE_RULE in rules or any(rule.get("outboundTag") == TAG for rule in rules):
+            status("出口探测", "自动直连关闭，未启用持续探测。")
+            status("新连接", "匹配分流规则时固定使用添加的出口。")
+        else:
+            status("出口", "该配置中没有 gg 管理的分流出口。")
+        return
+    if state != "active":
+        status("出口探测", "服务未运行，当前出口无法确认。", "33")
+        return
+    if config.get("api") != STATUS_API or STATUS_RULE not in rules:
+        status("出口探测", "请在菜单 4 中重新启用自动直连，以安装状态接口。", "33")
+        return
+    observation = read_observation()
+    if observation is None:
+        status("出口探测", "等待首次探测结果。", "33")
+        status("新连接", "探测通过前使用本机直连。", "33")
+        return
+    alive, delay, timestamp = observation
+    usable = alive and delay < 99999999
+    status("出口探测", f"正常（{delay} ms）" if usable else "探测未通过。", "32" if usable else "33")
+    status("新连接", "使用添加的出口。" if usable else "已回退到本机直连。", "32" if usable else "33")
+    if timestamp:
+        print(f"  探测时间  {datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec='seconds')}")
 
 
 def write_file(path, data, source, metadata, prefix):
@@ -380,6 +510,12 @@ def show_service_status(target):
         if state == "active" and fields.get("ActiveEnterTimestamp"):
             print(f"  启动时间  {fields['ActiveEnterTimestamp']}")
     print()
+    try:
+        show_outbound_status(path, fields.get("ActiveState") if not result.returncode else None)
+    except (SetupError, OSError, ValueError, OverflowError) as error:
+        message = str(error) if isinstance(error, SetupError) else "无法读取出口状态。"
+        status("出口探测", message, "33")
+    print()
     if (saved.get("path"), saved.get("service")) != (str(path), service):
         status("上次应用", "此配置没有 gg 的应用记录。", "33")
         return
@@ -427,6 +563,8 @@ def install(path, service, outbound, failover=None):
             raise SetupError("配置文件已被其它程序修改，请重新运行脚本。")
         if service_core(service, path)[:2] != (core, cwd):
             raise SetupError("V2Ray 进程的运行方式已变更，请重新运行脚本。")
+        if fallback_label == "开启":
+            prepare_status_socket(service)
         backup = write_file(path, original, None, metadata, ".v2ray-backup-")
         status("备份", str(backup))
         record_application(path, service, "pending")
