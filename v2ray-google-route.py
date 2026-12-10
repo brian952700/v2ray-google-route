@@ -409,8 +409,10 @@ def main():
         raise SetupError("请在 Debian 服务器终端运行此脚本。")
     if os.geteuid() != 0:
         if script == COMMAND_PATH:
-            os.execv("/usr/bin/sudo", ["sudo", "--", str(COMMAND_PATH)])
-        raise SetupError("首次安装请在终端使用 sudo python3 运行此脚本。")
+            if os.access("/usr/bin/sudo", os.X_OK):
+                os.execv("/usr/bin/sudo", ["sudo", "--", str(COMMAND_PATH)])
+            raise SetupError("请切换到 root 后运行 gg。")
+        raise SetupError("请在 root 终端使用 python3 运行此脚本。")
     with open("/run/lock/v2ray-google-route.lock", "a", opener=private_lock) as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         menu(script, prepare_manager(script))
