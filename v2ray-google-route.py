@@ -7,6 +7,7 @@ import binascii
 from datetime import datetime
 import fcntl
 import getpass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,9 @@ from uuid import UUID
 import warnings
 
 
+VERSION = "2.0"
+STALE_SECONDS = 90
+BACKUP_COUNT = 5
 TAG = "google-services-egress"
 FAILOVER_TAG = "gg-google-failover"
 FALLBACK_TAG = "gg-google-direct-fallback"
@@ -52,39 +56,40 @@ COMMAND_PATH = Path("/usr/local/bin/gg")
 STATE_PATH = Path("/var/lib/v2ray-google-route/settings.json")
 RESULT_PATH = STATE_PATH.with_name("last-application.json")
 COMMAND_MARKER = b"#!/usr/bin/python3\n# Managed by v2ray-google-route.\n"
-GOOGLE_ACCOUNT_DOMAINS = [
+# Released lists are immutable. Append a new snapshot when changing the rules.
+DOMAINS_19 = (
+    "domain:gemini.google.com",
+    "domain:bard.google.com",
+    "domain:aistudio.google.com",
+    "domain:ai.google.dev",
+    "domain:gemini.google",
+    "domain:deepmind.google",
+    "domain:labs.google",
+    "domain:notebooklm.google",
+    "domain:notebooklm.google.com",
+    "full:notebook.google.com",
+    "full:generativelanguage.googleapis.com",
+    "full:aiplatform.googleapis.com",
+    r"regexp:^[a-z0-9-]+-aiplatform\.googleapis\.com$",
+    "domain:antigravity.google",
+    "full:cloudcode-pa.googleapis.com",
+    "full:daily-cloudcode-pa.googleapis.com",
+    "full:autopush-cloudcode-pa.googleapis.com",
+    "domain:scholar.googleusercontent.com",
+    r"regexp:^scholar\.google\.(com|[a-z]{2}|(com|co)\.[a-z]{2})$",
+)
+DOMAINS_18 = tuple(d for d in DOMAINS_19 if d != "full:notebook.google.com")
+DOMAINS_22 = DOMAINS_19 + (
     "domain:accounts.google.com",
     "domain:myaccount.google.com",
     "full:oauth2.googleapis.com",
-]
-GOOGLE_RULE = {
-    "type": "field",
-    "domain": [
-        "domain:gemini.google.com",
-        "domain:bard.google.com",
-        "domain:aistudio.google.com",
-        "domain:ai.google.dev",
-        "domain:gemini.google",
-        "domain:deepmind.google",
-        "domain:labs.google",
-        "domain:notebooklm.google",
-        "domain:notebooklm.google.com",
-        "full:notebook.google.com",
-        "full:generativelanguage.googleapis.com",
-        "full:aiplatform.googleapis.com",
-        r"regexp:^[a-z0-9-]+-aiplatform\.googleapis\.com$",
-        "domain:antigravity.google",
-        "full:cloudcode-pa.googleapis.com",
-        "full:daily-cloudcode-pa.googleapis.com",
-        "full:autopush-cloudcode-pa.googleapis.com",
-        "domain:scholar.googleusercontent.com",
-        r"regexp:^scholar\.google\.(com|[a-z]{2}|(com|co)\.[a-z]{2})$",
-    ] + GOOGLE_ACCOUNT_DOMAINS,
-    "outboundTag": TAG,
-}
-FAILOVER_RULE = {"type": "field", "domain": GOOGLE_RULE["domain"], "balancerTag": FAILOVER_TAG}
-PREVIOUS_DOMAINS = [domain for domain in GOOGLE_RULE["domain"] if domain not in GOOGLE_ACCOUNT_DOMAINS]
-PREVIOUS_FAILOVER_RULE = {**FAILOVER_RULE, "domain": PREVIOUS_DOMAINS}
+)
+CURRENT_DOMAINS = DOMAINS_22
+KNOWN_DOMAINS = tuple(frozenset(ds) for ds in (DOMAINS_18, DOMAINS_19, DOMAINS_22, CURRENT_DOMAINS))
+GOOGLE_RULE = {"type": "field", "domain": list(CURRENT_DOMAINS), "outboundTag": TAG}
+FAILOVER_RULE = {"type": "field", "domain": list(CURRENT_DOMAINS), "balancerTag": FAILOVER_TAG}
+
+
 SS_METHODS = {
     "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
 }
@@ -104,7 +109,7 @@ def color(text, style):
 def heading(title):
     print()
     print(color(title, "1;36"))
-    print(color("┄" * 30, "36"))
+    print(color("┄" * 36, "90"))
 
 
 def status(label, message, style="36"):
@@ -141,16 +146,18 @@ def parse_outbound(link, protocol):
                 payload, query = payload.split("?", 1)
                 if query:
                     raise SetupError("此脚本支持无插件的标准 Shadowsocks 链接。")
-            if "@" not in payload:
+            legacy = "@" not in payload
+            if legacy:
                 payload = base64_text(unquote(payload))
             credentials, host = payload.rsplit("@", 1)
             host_parts = urlsplit("//" + host)
             if host_parts.path not in {"", "/"} or host_parts.username is not None:
                 raise SetupError("Shadowsocks 链接的地址格式无效。")
             address, port = endpoint(host_parts)
-            credentials = unquote(credentials)
-            if ":" not in credentials:
-                credentials = base64_text(credentials)
+            if not legacy:
+                credentials = unquote(credentials)
+                if ":" not in credentials:
+                    credentials = base64_text(credentials)
             method, password = credentials.split(":", 1)
             if method not in SS_METHODS or not password:
                 raise SetupError("需要 AES-128-GCM、AES-256-GCM 或 ChaCha20-IETF-Poly1305 和非空密码。")
@@ -203,16 +210,18 @@ def parse_outbound(link, protocol):
         raise SetupError("出口链接格式无效。请检查 UUID、地址和端口。") from None
 
 
-def command(args, **kwargs):
+def command(args, timeout=120, **kwargs):
     return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                          timeout=120, check=False, **kwargs)
+                          timeout=timeout, check=False, **kwargs)
 
 
-def service_core(service, path):
-    result = command(["systemctl", "show", "-p", "MainPID", "--value", service])
+def service_core(service, path, expected_pid=None):
+    result = command(["systemctl", "show", "-p", "MainPID", "--value", "--", service], timeout=8)
     pid = result.stdout.strip()
     if result.returncode or not pid.isdigit() or int(pid) <= 0:
         raise SetupError("指定服务必须正在运行，才能核对它实际加载的配置。")
+    if expected_pid is not None and pid.decode() != expected_pid:
+        raise SetupError("核对配置时主进程已变化。")
     process = Path("/proc") / pid.decode()
     args = os.fsdecode((process / "cmdline").read_bytes()).rstrip("\0").split("\0")
     core = (process / "exe").resolve(strict=True)
@@ -226,6 +235,9 @@ def service_core(service, path):
     config_paths = []
     for index, arg in enumerate(flags):
         flag, separator, value = arg.partition("=")
+        if (flag.lstrip("-") in {"c", "config", "format"} and flag.startswith("-")
+                and not separator and index + 1 >= len(flags)):
+            raise SetupError("服务的配置参数不完整。")
         if flag.lstrip("-") in {"c", "config"} and flag.startswith("-"):
             config_paths.append((cwd / (value if separator else flags[index + 1])).resolve())
         if flag.lstrip("-") in {"format"} and flag.startswith("-"):
@@ -245,7 +257,7 @@ def service_core(service, path):
 def validate(path, candidate, core, cwd, env):
     for flags in (["test", "-format", "json", "-c"], ["-test", "-format", "json", "-config"]):
         if command([core, *flags, str(path)], cwd=cwd, env=env).returncode == 0:
-            if command([core, *flags, str(candidate)], cwd=cwd, env=env).returncode:
+            if candidate != path and command([core, *flags, str(candidate)], cwd=cwd, env=env).returncode:
                 raise SetupError("V2Ray 未通过新配置校验。请检查内核版本和出口传输兼容性。")
             return
     raise SetupError("V2Ray 未通过原配置校验，或此版本的校验命令不受支持。")
@@ -258,7 +270,48 @@ def is_direct(outbound):
             and not (outbound.get("streamSettings") or {}).get("sockopt", {}).get("dialerProxy"))
 
 
-def merge(config, outbound, failover=None):
+def unique_keys(items):
+    result = dict(items)
+    if len(result) != len(items):
+        raise SetupError("JSON 存在同名字段，已停止以免丢失配置。")
+    return result
+
+
+def decode_config(data):
+    try:
+        cfg = json.loads(data, object_pairs_hook=unique_keys)
+    except json.JSONDecodeError as error:
+        raise SetupError(f"配置不是标准 JSON，请检查第 {error.lineno} 行、第 {error.colno} 列。") from None
+    if not isinstance(cfg, dict) or not isinstance(cfg.get("routing", {}), dict):
+        raise SetupError("配置根节点和 routing 必须是 JSON 对象。")
+    for obj, name in ((cfg, "inbounds"), (cfg, "outbounds"),
+                      (cfg.get("routing", {}), "rules"), (cfg.get("routing", {}), "balancers")):
+        entries = obj.get(name, [])
+        if not isinstance(entries, list) or not all(isinstance(v, dict) for v in entries):
+            raise SetupError(f"配置中的 {name} 必须是对象数组。")
+    return cfg
+
+
+def managed_rule(rules):
+    found = [r for r in rules if r.get("outboundTag") == TAG or r.get("balancerTag") == FAILOVER_TAG]
+    if not found:
+        return None
+    if len(found) != 1:
+        raise SetupError("有多条规则引用 gg 出口，已停止以保留原规则。")
+    rule = found[0]
+    domains = rule.get("domain")
+    template = FAILOVER_RULE if "balancerTag" in rule else GOOGLE_RULE
+    if (not isinstance(domains, list) or not all(isinstance(d, str) for d in domains)
+            or rule != {**template, "domain": domains}):
+        raise SetupError("gg 规则包含自定义字段或类型异常，已保留原配置。")
+    keys = frozenset(domains)
+    if len(keys) != len(domains) or keys not in KNOWN_DOMAINS:
+        delta = len(keys.symmetric_difference(CURRENT_DOMAINS))
+        raise SetupError(f"gg 域名列表有重复项或未知修改（与本版相差 {delta} 项），请先核对。")
+    return rule
+
+
+def merge(config, outbound, failover=None, *, rules_only=False, update_domains=True):
     outbounds = config.get("outbounds")
     if not isinstance(outbounds, list) or not any(
         item.get("protocol") == "vmess" for item in config.get("inbounds", [])
@@ -274,61 +327,64 @@ def merge(config, outbound, failover=None):
             raise SetupError("现有配置有重复的出口标签。")
         if tag:
             by_tag[tag] = entry
-    old_outbound = next((item for item in outbounds if item.get("tag") == TAG), None)
-    previous_rule = {**GOOGLE_RULE, "domain": PREVIOUS_DOMAINS}
-    original_rule = {
-        **GOOGLE_RULE,
-        "domain": [domain for domain in PREVIOUS_DOMAINS if domain != "full:notebook.google.com"],
-    }
-    known_rules = (GOOGLE_RULE, previous_rule, original_rule, FAILOVER_RULE, PREVIOUS_FAILOVER_RULE)
-    managed_rules = [rule for rule in rules if rule in known_rules]
-    if len(managed_rules) != int(old_outbound is not None):
-        raise SetupError("现有配置已部分占用脚本使用的出口或规则。")
-    remaining = [rule for rule in rules if rule not in managed_rules and rule != STATUS_RULE]
-    existing_failover = any(rule in managed_rules for rule in (FAILOVER_RULE, PREVIOUS_FAILOVER_RULE))
-    managed_balancers = [item for item in balancers if item.get("tag") == FAILOVER_TAG]
-    managed_direct = next((item for item in outbounds if item.get("tag") == FALLBACK_TAG), None)
-    if existing_failover:
-        if (managed_balancers != [FAILOVER_BALANCER] or managed_direct != FALLBACK_OUTBOUND
+    old = by_tag.get(TAG)
+    rule = managed_rule(rules)
+    if (old is None) != (rule is None) or (rules_only and rule is None):
+        raise SetupError("gg 出口或规则不完整，已保留现有配置。")
+    if old is not None and old.get("protocol") not in {"vless", "shadowsocks"}:
+        raise SetupError("gg 出口标签已被其他协议占用。")
+    active = rule is not None and "balancerTag" in rule
+    bal = [b for b in balancers if b.get("tag") == FAILOVER_TAG]
+    direct = by_tag.get(FALLBACK_TAG)
+    if active:
+        if (bal != [FAILOVER_BALANCER] or direct != FALLBACK_OUTBOUND
                 or config.get("observatory") != FAILOVER_OBSERVATORY):
-            raise SetupError("现有自动直连配置不完整，无法安全更新。")
-    elif managed_balancers or managed_direct:
-        raise SetupError("配置中已有相同名称的自动直连出口或负载均衡器。")
-    if failover is None:
-        failover = existing_failover
-    configure_status_api(config, rules, failover)
-    if failover and (any(key in config for key in ("burstObservatory", "multiObservatory"))
-                     or ("observatory" in config and not existing_failover)
-                     or any(tag.startswith(TAG) and tag != TAG for tag in by_tag)):
+            raise SetupError("自动直连配置不完整，已停止更新。")
+    elif bal or direct:
+        raise SetupError("配置中存在同名的自动直连出口或负载均衡器。")
+    enabled = active if failover is None else failover
+    if enabled and (any(key in config for key in ("burstObservatory", "multiObservatory"))
+                    or ("observatory" in config and not active)
+                    or any(t.startswith(TAG) and t != TAG for t in by_tag)):
         raise SetupError("现有出口标签或健康检查与自动直连功能冲突。")
-    block_rules = []
-    direct_rules = []
-    for rule in remaining:
-        if rule.get("outboundTag") == FALLBACK_TAG:
-            raise SetupError("已有规则引用自动直连的保留出口标签。")
-        target = by_tag.get(rule.get("outboundTag"), {})
-        blocks = target.get("protocol") == "blackhole"
-        if rule.get("balancerTag") or not (blocks or is_direct(target)):
-            raise SetupError("已有规则指向其它代理、负载均衡或未知出口，需先处理规则冲突。")
-        (block_rules if blocks else direct_rules).append(rule)
+    if any(r.get("outboundTag") == FALLBACK_TAG for r in rules):
+        raise SetupError("已有其他规则引用自动直连的保留出口。")
 
-    freedom = next((item for item in outbounds if item is not managed_direct and is_direct(item)), None)
-    if freedom is None:
-        freedom = {"protocol": "freedom", "settings": {}}
-    config["outbounds"] = [freedom] + [
-        item for item in outbounds if item is not freedom and item is not old_outbound
-        and item is not managed_direct
-    ] + [outbound]
-    routing["rules"] = ([STATUS_RULE] if failover else []) + block_rules + [
-        FAILOVER_RULE if failover else GOOGLE_RULE
-    ] + direct_rules
-    if failover:
-        config["outbounds"].append(FALLBACK_OUTBOUND)
-        routing["balancers"] = [item for item in balancers if item not in managed_balancers] + [FAILOVER_BALANCER]
+    if rule is not None:
+        # Preserve rule priority, all non-gg entries and the user's outbound order.
+        new_rule = dict(FAILOVER_RULE if enabled else GOOGLE_RULE)
+        if not update_domains or set(rule["domain"]) == set(CURRENT_DOMAINS):
+            new_rule["domain"] = rule["domain"]
+        rules[rules.index(rule)] = new_rule
+        if rules_only:
+            return
+        outbounds[outbounds.index(old)] = outbound
+        if failover is None:
+            return
+    else:
+        # Only a confirmed first takeover may choose a new default outbound.
+        if rules:
+            raise SetupError("首次接管前必须确认如何处理已有规则。")
+        freedom = next((entry for entry in outbounds if is_direct(entry)), None)
+        if freedom is not None:
+            outbounds.remove(freedom)
+        outbounds.insert(0, freedom or {"protocol": "freedom", "settings": {}})
+        outbounds.append(outbound)
+        rules.append(dict(FAILOVER_RULE if enabled else GOOGLE_RULE))
+
+    configure_status_api(config, rules, enabled)
+    if enabled and STATUS_RULE not in rules:
+        rules.insert(0, STATUS_RULE)
+    elif not enabled and STATUS_RULE in rules:
+        rules.remove(STATUS_RULE)
+    if enabled and not active:
+        outbounds.append(FALLBACK_OUTBOUND)
+        routing.setdefault("balancers", []).append(FAILOVER_BALANCER)
         config["observatory"] = FAILOVER_OBSERVATORY
-    elif existing_failover:
-        routing["balancers"] = [item for item in balancers if item not in managed_balancers]
-        if not routing["balancers"]:
+    elif active and not enabled:
+        outbounds.remove(direct)
+        balancers.remove(bal[0])
+        if not balancers:
             del routing["balancers"]
         del config["observatory"]
 
@@ -342,6 +398,8 @@ def configure_status_api(config, rules, enabled):
     if (matches or status_rules or (current_api or {}).get("tag") == STATUS_API["tag"]) and not managed:
         raise SetupError("现有配置占用了 gg 出口状态接口的保留标签。")
     if enabled:
+        if any(item.get("tag") == STATUS_API["tag"] for item in config["outbounds"]):
+            raise SetupError("已有出口占用 gg 状态接口的标签。")
         if current_api is not None and not managed:
             raise SetupError("已有独立的 V2Ray API 配置，无法自动添加 gg 出口状态接口。")
         if not managed:
@@ -398,7 +456,7 @@ def protobuf_fields(data):
 def read_observation():
     method = "/v2ray.core.app.observatory.command.ObservatoryService/GetOutboundStatus"
     args = [
-        "curl", "-fsS", "--noproxy", "*", "--max-time", "3", "--http2-prior-knowledge",
+        "curl", "-q", "-fsS", "--noproxy", "*", "--max-time", "3", "--http2-prior-knowledge",
         "--unix-socket", str(STATUS_SOCKET), "-H", "Content-Type: application/grpc",
         "-H", "TE: trailers", "--data-binary", "@-", "http://localhost" + method,
     ]
@@ -421,32 +479,49 @@ def read_observation():
 
 
 def show_outbound_status(path, state):
-    config = json.loads(path.read_bytes())
-    rules = config.get("routing", {}).get("rules", [])
-    if not any(rule in rules for rule in (FAILOVER_RULE, PREVIOUS_FAILOVER_RULE)):
-        if GOOGLE_RULE in rules or any(rule.get("outboundTag") == TAG for rule in rules):
-            status("出口探测", "自动直连关闭，未启用持续探测。")
-            status("新连接", "匹配分流规则时固定使用添加的出口。")
-        else:
-            status("出口", "该配置中没有 gg 管理的分流出口。")
-        return
     if state != "active":
-        status("出口探测", "服务未运行，当前出口无法确认。", "33")
+        status("当前线路", "服务未运行或状态未知，无法确认。", "33")
         return
-    if config.get("api") != STATUS_API or STATUS_RULE not in rules:
-        status("出口探测", "请在菜单 4 中重新启用自动直连，以安装状态接口。", "33")
+    cfg = decode_config(path.read_bytes())
+    rules = cfg.get("routing", {}).get("rules", [])
+    rule = managed_rule(rules)
+    exits = cfg.get("outbounds", [])
+    targets = [o for o in exits if o.get("tag") == TAG]
+    if rule is None or len(targets) != 1:
+        status("分流出口", "未找到完整的 gg 配置。", "33")
+        return
+    protocol = {"vless": "VLESS", "shadowsocks": "Shadowsocks"}.get(targets[0].get("protocol"))
+    status("出口协议", protocol or "未知")
+    status("默认出口", "本机直连" if exits and is_direct(exits[0]) else "自定义，请核对配置")
+    if "balancerTag" not in rule:
+        status("故障回退", "已关闭 · 未持续探测")
+        status("分流策略", "匹配时固定使用添加的出口")
+        return
+    if (cfg.get("observatory") != FAILOVER_OBSERVATORY
+            or FAILOVER_BALANCER not in cfg["routing"].get("balancers", [])
+            or FALLBACK_OUTBOUND not in exits):
+        status("当前线路", "回退配置异常，无法确认。", "33")
+        return
+    status("故障回退", "已开启 · 30 秒")
+    if (cfg.get("api") != STATUS_API or STATUS_RULE not in rules
+            or STATUS_INBOUND not in cfg.get("inbounds", [])):
+        status("出口探测", "请用菜单 4 → 1 补装状态接口。", "33")
         return
     observation = read_observation()
     if observation is None:
-        status("出口探测", "等待首次探测结果。", "33")
-        status("新连接", "探测通过前使用本机直连。", "33")
+        status("出口探测", "等待首次结果，预计暂走本机直连。", "33")
         return
     alive, delay, timestamp = observation
+    age = int(time.time()) - timestamp if isinstance(timestamp, int) else -1
+    if age < 0 or age > STALE_SECONDS:
+        status("最近探测", f"{age} 秒前 · 已过期" if age >= 0 else "时间异常或缺失", "33")
+        status("当前线路", "待确认，请稍后再查。", "33")
+        return
     usable = alive and delay < 99999999
-    status("出口探测", f"正常（{delay} ms）" if usable else "探测未通过。", "32" if usable else "33")
-    status("新连接", "使用添加的出口。" if usable else "已回退到本机直连。", "32" if usable else "33")
-    if timestamp:
-        print(f"  探测时间  {datetime.fromtimestamp(timestamp).astimezone().isoformat(timespec='seconds')}")
+    detail = f"可达 · {delay} ms" if usable else "未通过"
+    style = "32" if usable else "33"
+    status("最近探测", f"{detail} · {age} 秒前", style)
+    status("匹配规则", "新连接预计走添加的出口" if usable else "新连接预计回退到本机直连", style)
 
 
 def write_file(path, data, source, metadata, prefix):
@@ -458,6 +533,7 @@ def write_file(path, data, source, metadata, prefix):
             if source:
                 os.fchown(stream.fileno(), metadata.st_uid, metadata.st_gid)
                 shutil.copystat(source, temporary)
+                os.utime(temporary, None)
             os.fsync(stream.fileno())
         except BaseException:
             temporary.unlink(missing_ok=True)
@@ -465,14 +541,36 @@ def write_file(path, data, source, metadata, prefix):
     return temporary
 
 
-def restart(service):
-    if command(["systemctl", "restart", service]).returncode:
-        return False
+def service_fields(service):
+    result = command([
+        "systemctl", "show", "--no-pager", "-p", "LoadState", "-p", "ActiveState",
+        "-p", "SubState", "-p", "MainPID", "-p", "ActiveEnterTimestamp", "--", service,
+    ], timeout=8)
+    fields = dict(line.split("=", 1) for line in os.fsdecode(result.stdout).splitlines() if "=" in line)
+    if result.returncode or fields.get("LoadState") != "loaded" or not fields.get("ActiveState"):
+        raise SetupError("无法读取服务状态，请检查 systemd 服务名。")
+    return fields
+
+
+def running_pid(fields):
+    pid = fields.get("MainPID", "")
+    if (fields.get("ActiveState") == "active" and fields.get("SubState") == "running"
+            and pid.isdigit() and int(pid) > 0):
+        return pid
+    return None
+
+
+def restart(service, path):
+    if command(["systemctl", "restart", "--", service]).returncode:
+        raise SetupError("systemd 重启命令失败。")
+    pid = None
     for _ in range(3):
         time.sleep(1)
-        if command(["systemctl", "is-active", "--quiet", service]).returncode:
-            return False
-    return True
+        current = running_pid(service_fields(service))
+        if not current or (pid and current != pid):
+            raise SetupError("观察期间服务停止或主进程发生变化。")
+        pid = current
+    service_core(service, path, expected_pid=pid)
 
 
 def record_application(path, service, result):
@@ -496,50 +594,164 @@ def finish_application(path, service, result):
         status("提示", "无法保存最终结果，请以本次终端输出为准。", "33")
 
 
-def show_service_status(target):
-    heading("服务状态与上次应用结果")
-    saved = json.loads(RESULT_PATH.read_bytes()) if RESULT_PATH.exists() else {}
-    path, service = target or (Path(saved.get("path", "/etc/v2ray/config.json")),
-                               saved.get("service", "v2ray.service"))
-    print(f"  服务  {service}\n  配置  {path}\n")
-    result = command([
-        "systemctl", "show", "--no-pager", "-p", "LoadState", "-p", "ActiveState",
-        "-p", "SubState", "-p", "MainPID", "-p", "ActiveEnterTimestamp", "--", service,
-    ])
-    fields = dict(line.split("=", 1) for line in os.fsdecode(result.stdout).splitlines() if "=" in line)
-    if result.returncode or fields.get("LoadState") != "loaded" or not fields.get("ActiveState"):
-        status("当前", "无法读取服务状态，请检查 systemd 服务名。", "33")
-    else:
-        state = fields["ActiveState"]
-        status("当前", f"{state} ({fields.get('SubState') or '未知'})",
-               "32" if state == "active" else "33")
-        pid = fields.get("MainPID")
-        if pid and pid != "0":
-            print(f"  进程 PID  {pid}")
-        if state == "active" and fields.get("ActiveEnterTimestamp"):
-            print(f"  启动时间  {fields['ActiveEnterTimestamp']}")
-    print()
+def read_record():
     try:
-        show_outbound_status(path, fields.get("ActiveState") if not result.returncode else None)
-    except (SetupError, OSError, ValueError, OverflowError) as error:
-        message = str(error) if isinstance(error, SetupError) else "无法读取出口状态。"
-        status("出口探测", message, "33")
+        value = json.loads(RESULT_PATH.read_bytes())
+        if not isinstance(value, dict) or not all(
+            isinstance(value.get(k), str) for k in ("path", "service", "result", "time")
+        ):
+            raise ValueError
+        if (not Path(value["path"]).is_absolute() or
+                not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service", value["service"])):
+            raise ValueError
+        return value
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        return None
+
+
+def show_service_status(target):
+    heading("服务与出口状态")
+    saved = read_record()
+    path, service = target or (Path((saved or {}).get("path", "/etc/v2ray/config.json")),
+                               (saved or {}).get("service", "v2ray.service"))
+    print(f"  服务名称  {service}\n  配置文件  {path}\n")
+    try:
+        fields = service_fields(service)
+        pid = running_pid(fields)
+        state = fields["ActiveState"]
+        detail = fields.get("SubState", "未知")
+        status("服务状态", f"{state} ({detail})" + (f" · PID {pid}" if pid else ""), "32" if pid else "33")
+        if pid:
+            if fields.get("ActiveEnterTimestamp"):
+                status("启动时间", fields["ActiveEnterTimestamp"])
+            core, cwd, env = service_core(service, path, expected_pid=pid)
+            try:
+                version = command([core, "version"], cwd=cwd, env=env, timeout=3)
+                match = re.search(rb"V2Ray ([0-9.]+)", version.stdout)
+                if match:
+                    status("内核版本", match.group(1).decode())
+            except (OSError, subprocess.SubprocessError):
+                pass
+        print()
+        show_outbound_status(path, state if pid else None)
+    except (SetupError, OSError, ValueError, TypeError, AttributeError,
+            OverflowError, subprocess.SubprocessError) as error:
+        status("状态查询", str(error) if isinstance(error, SetupError) else "读取失败，请核对服务和配置。", "33")
     print()
+    if saved is None:
+        status("上次应用", "历史记录不可用。", "33")
+        return
     if (saved.get("path"), saved.get("service")) != (str(path), service):
-        status("上次应用", "此配置没有 gg 的应用记录。", "33")
+        status("上次应用", "此配置暂无应用记录。", "33")
         return
     messages = {
-        "success": ("新配置的重启和状态检查通过。", "32"),
-        "rolled_back": ("新配置重启或状态检查失败，已恢复原配置，服务已运行。", "33"),
-        "recovery_failed": ("新配置重启或状态检查失败，服务恢复也未通过检查。", "31"),
-        "pending": ("已开始应用，最终结果未记录。", "33"),
+        "success": ("重启和配置路径检查通过。", "32"),
+        "rolled_back": ("应用失败，已恢复原配置并通过重启检查。", "33"),
+        "recovery_failed": ("应用和恢复检查均未通过，请检查服务及备份。", "31"),
+        "replace_failed": ("替换失败，未发起重启。", "31"),
+        "restart_failed": ("手动重新加载未通过检查，磁盘配置未改写。", "31"),
+        "pending": ("操作中断或未记录最终结果。", "33"),
     }
     message, style = messages.get(saved.get("result"), ("结果未知。", "33"))
     status("上次应用", message, style)
-    print(f"  记录时间  {saved.get('time', '未知')}")
+    status("记录时间", saved["time"])
 
 
-def install(path, service, outbound, failover=None, *, first_install=False):
+def backup_prefix(path):
+    key = hashlib.sha256(os.fsencode(path)).hexdigest()[:16]
+    return f".v2ray-backup-gg2-{key}-"
+
+
+def rotate_backups(path):
+    # Only rotate matching private files created by v2. Never touch v1 backups.
+    pattern = re.compile(re.escape(backup_prefix(path)) + r"\d{19}-[a-z0-9_]{8}")
+    owned = []
+    for item in path.parent.iterdir():
+        if pattern.fullmatch(item.name):
+            meta = item.lstat()
+            if (stat.S_ISREG(meta.st_mode) and meta.st_uid == 0 and meta.st_nlink == 1
+                    and stat.S_IMODE(meta.st_mode) == 0o600):
+                owned.append(item)
+    for obsolete in sorted(owned)[1:-BACKUP_COUNT]:
+        obsolete.unlink()
+
+
+def takeover(config, registered):
+    rules = config.get("routing", {}).get("rules", [])
+    if rules:
+        tags = {o["tag"]: o.get("protocol") for o in config.get("outbounds", []) if o.get("tag")}
+        api = (config.get("api") or {}).get("tag")
+        counts = {"直连": 0, "拦截": 0, "API": 0, "代理或其他": 0}
+        for rule in rules:
+            tag = rule.get("outboundTag")
+            kind = "API" if api and tag == api else {
+                "freedom": "直连", "blackhole": "拦截"
+            }.get(tags.get(tag), "代理或其他")
+            counts[kind] += 1
+        status("原有规则", " · ".join(f"{k} {v}" for k, v in counts.items() if v), "33")
+        status("接管提示", f"确认后先备份，再清空全部 {len(rules)} 条旧规则。", "33")
+    if registered:
+        status("注意", "此路径已登记，但 gg 出口已消失，可能被其他程序改写。", "33")
+        if prompt("输入 reset 重新接管并替换旧规则，回车取消") != "reset":
+            status("取消", "已保留原配置。", "33")
+            return False
+    if rules:
+        rules.clear()
+    return True
+
+
+def check_unchanged(path, metadata, original, service, core, cwd):
+    current = path.stat()
+    if (not os.path.samestat(current, metadata) or current.st_nlink != 1
+            or (current.st_mode, current.st_uid, current.st_gid) !=
+               (metadata.st_mode, metadata.st_uid, metadata.st_gid)
+            or path.read_bytes() != original):
+        raise SetupError("配置或权限已被其他程序修改，请重新操作。")
+    if service_core(service, path)[:2] != (core, cwd):
+        raise SetupError("服务运行方式已变化，请重新操作。")
+
+
+def apply_changes(path, service, candidate, original, metadata):
+    prefix = f"{backup_prefix(path)}{time.time_ns()}-"
+    backup = write_file(path, original, None, metadata, prefix)
+    status("备份位置", str(backup))
+    record_application(path, service, "pending")
+    try:
+        os.replace(candidate, path)
+    except OSError:
+        finish_application(path, service, "replace_failed")
+        raise SetupError("替换配置失败，未重启服务。请检查目录权限和磁盘空间。") from None
+    try:
+        status("正在应用", f"重启 {service} 并核对主进程和配置…")
+        restart(service, path)
+    except BaseException as error:
+        restored = False
+        try:
+            restore = write_file(path, original, path, metadata, ".v2ray-restore-")
+            try:
+                os.replace(restore, path)
+            finally:
+                restore.unlink(missing_ok=True)
+            restart(service, path)
+            restored = True
+        except (SetupError, OSError, subprocess.SubprocessError, KeyboardInterrupt, ValueError):
+            pass
+        finish_application(path, service, "rolled_back" if restored else "recovery_failed")
+        reason = str(error) if isinstance(error, SetupError) else "应用中断或服务检查失败。"
+        if restored:
+            raise SetupError(reason + "已恢复原配置，重启检查通过。") from None
+        raise SetupError(f"{reason}恢复检查失败，请检查 systemd。备份位于 {backup}") from None
+    finish_application(path, service, "success")
+    status("应用成功", f"{service} 正在运行。", "32")
+    try:
+        rotate_backups(path)
+    except OSError:
+        status("备份提示", "未能完成备份轮换，已保留本次配置。", "33")
+
+
+def install(path, service, outbound, failover=None, *, first_install=False, registered=False):
     heading("确认配置")
     print(f"  配置文件  {path}\n  服务名称  {service}")
     core, cwd, env = service_core(service, path)
@@ -547,61 +759,60 @@ def install(path, service, outbound, failover=None, *, first_install=False):
     if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1:
         raise SetupError("配置必须是普通文件，且不能有多个硬链接。")
     original = path.read_bytes()
-    config = json.loads(original)
-    existing_outbound = next((item for item in config.get("outbounds", [])
-                              if item.get("tag") == TAG), None)
+    config = decode_config(original)
+    existing = next((o for o in config.get("outbounds", []) if o.get("tag") == TAG), None)
+    rules_only = outbound is None and failover is None
+    if existing is None:
+        if not first_install or outbound is None:
+            raise SetupError("找不到 gg 出口，请先用菜单 1 核对并登记配置。")
+        if not takeover(config, registered):
+            return False
     if outbound is None:
-        outbound = existing_outbound
-        if outbound is None:
-            raise SetupError("请先通过菜单安装分流出口。")
-    if first_install and existing_outbound is None:
-        rules = config.get("routing", {}).get("rules", [])
-        if rules:
-            status("旧规则", f"检测到 {len(rules)} 条 routing.rules。确认后将全部替换，原配置会先备份。", "33")
-            config["routing"]["rules"] = []
-    merge(config, outbound, failover)
+        outbound = existing
+    old_count = 0
+    if rules_only:
+        old = managed_rule(config.get("routing", {}).get("rules", []))
+        old_count = len(old["domain"]) if old else 0
+    merge(config, outbound, failover, rules_only=rules_only, update_domains=rules_only or first_install)
+    rule = managed_rule(config["routing"]["rules"])
+    enabled = "balancerTag" in rule
     protocol = {"vless": "VLESS", "shadowsocks": "Shadowsocks"}[outbound["protocol"]]
-    fallback_label = "开启" if FAILOVER_RULE in config["routing"]["rules"] else "关闭"
-    print(f"  出口类型  {protocol}\n  故障直连  {fallback_label}\n")
-    status("校验", "正在检查服务和 V2Ray 配置…")
-    data = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode()
+    status("出口协议", protocol)
+    status("故障回退", "已开启 · 30 秒" if enabled else "已关闭")
+    if rules_only:
+        status("匹配条件", f"{old_count} → {len(CURRENT_DOMAINS)} 项")
+    previous = json.loads(original)
+    if failover is True and STATUS_RULE not in previous.get("routing", {}).get("rules", []):
+        status("状态接口", "将添加本机专用的探测接口、入站及路由。")
+    if config == previous:
+        status("无需更新", "磁盘配置相同，跳过写入、备份和自动重启。", "32")
+        if first_install:
+            return True
+        if rules_only and prompt("如需强制重启，输入 restart，回车返回") == "restart":
+            validate(path, path, core, cwd, env)
+            check_unchanged(path, metadata, original, service, core, cwd)
+            record_application(path, service, "pending")
+            try:
+                restart(service, path)
+            except BaseException:
+                finish_application(path, service, "restart_failed")
+                raise
+            finish_application(path, service, "success")
+            status("重启成功", f"{service} 正在运行。", "32")
+        return False
+    data = (json.dumps(config, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
+    status("校验配置", "正在检查原配置与新配置…")
     candidate = write_file(path, data, path, metadata, ".v2ray-candidate-")
     try:
         validate(path, candidate, core, cwd, env)
-        status("通过", "原配置和新配置均通过 V2Ray 校验。", "32")
-        status("提示", "重启 V2Ray 时，现有连接可能短暂中断。", "33")
-        print()
-        if prompt("输入 yes 应用并重启", "回车取消").lower() != "yes":
-            status("取消", "已返回管理菜单。", "33")
+        status("校验通过", "重启时现有连接可能短暂中断。", "33")
+        if prompt("输入 yes 应用并重启，回车取消").lower() != "yes":
+            status("已取消", "原配置未改动。", "33")
             return False
-        if path.stat().st_ino != metadata.st_ino or path.read_bytes() != original:
-            raise SetupError("配置文件已被其它程序修改，请重新运行脚本。")
-        if service_core(service, path)[:2] != (core, cwd):
-            raise SetupError("V2Ray 进程的运行方式已变更，请重新运行脚本。")
-        if fallback_label == "开启":
+        if enabled and config.get("api") == STATUS_API:
             prepare_status_socket(service)
-        backup = write_file(path, original, None, metadata, ".v2ray-backup-")
-        status("备份", str(backup))
-        record_application(path, service, "pending")
-        status("重启", f"正在重启 {service} 并检查运行状态…")
-        os.replace(candidate, path)
-        try:
-            if not restart(service):
-                raise SetupError("服务重启或状态检查失败。")
-            service_core(service, path)
-        except BaseException:
-            try:
-                restore = write_file(path, original, path, metadata, ".v2ray-restore-")
-                os.replace(restore, path)
-                restored = restart(service)
-            except (OSError, subprocess.SubprocessError, KeyboardInterrupt):
-                restored = False
-            finish_application(path, service, "rolled_back" if restored else "recovery_failed")
-            if restored:
-                raise SetupError("新配置未成功启动，已恢复原配置且服务正在运行。") from None
-            raise SetupError(f"服务恢复检查失败，请检查 systemd。原配置备份位于 {backup}") from None
-        finish_application(path, service, "success")
-        status("完成", f"{service} 正在运行。", "32")
+        check_unchanged(path, metadata, original, service, core, cwd)
+        apply_changes(path, service, candidate, original, metadata)
         return True
     finally:
         candidate.unlink(missing_ok=True)
@@ -660,63 +871,87 @@ def install_manager_file(target, data, mode):
         temporary.unlink(missing_ok=True)
 
 
+def update_manager(data):
+    if COMMAND_PATH.exists() and COMMAND_PATH.read_bytes() == data:
+        if stat.S_IMODE(COMMAND_PATH.stat().st_mode) != 0o755:
+            COMMAND_PATH.chmod(0o755)
+        return False
+    install_manager_file(COMMAND_PATH, data, 0o755)
+    return True
+
+
 def save_manager(script_data, path, service):
-    install_manager_file(COMMAND_PATH, script_data, 0o755)
-    settings = json.dumps({"path": str(path), "service": service}) + "\n"
-    install_manager_file(STATE_PATH, settings.encode(), 0o600)
-    status("完成", "以后在终端输入 gg 打开管理菜单。", "32")
+    update_manager(script_data)
+    settings = (json.dumps({"path": str(path), "service": service}) + "\n").encode()
+    if not STATE_PATH.exists() or STATE_PATH.read_bytes() != settings:
+        install_manager_file(STATE_PATH, settings, 0o600)
+    status("登记完成", "以后输入 gg 打开管理菜单。", "32")
+
+
+def saved_target():
+    if not STATE_PATH.exists():
+        return None
+    try:
+        settings = json.loads(STATE_PATH.read_bytes())
+        path, service = Path(settings["path"]), settings["service"]
+        if not path.is_absolute() or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.@-]*\.service", service):
+            raise ValueError
+        return path, service
+    except (ValueError, TypeError, KeyError):
+        raise SetupError(f"管理设置损坏，请核对 {STATE_PATH} 的 path 和 service。原配置未动。") from None
 
 
 def menu(script, script_data):
-    target = None
-    if STATE_PATH.exists():
-        settings = json.loads(STATE_PATH.read_bytes())
-        target = (Path(settings["path"]), settings["service"])
-        if script != COMMAND_PATH:
-            install_manager_file(COMMAND_PATH, script_data, 0o755)
-            status("完成", "gg 菜单已更新。", "32")
+    target = saved_target()
+    if target and script != COMMAND_PATH:
+        if update_manager(script_data):
+            status("更新成功", f"gg v{VERSION} 已安装，V2Ray 未重启。", "32")
+        else:
+            status("无需更新", f"已安装相同的 gg v{VERSION}。", "32")
     while True:
-        heading("V2Ray · Google 分流管理")
+        heading(f"V2Ray · Google 分流管理    v{VERSION}")
         if target:
             path, service = target
             print(f"  服务  {service}\n  配置  {path}")
         else:
-            print("  尚未登记 V2Ray 配置")
+            print("  尚未登记配置，请先选择 1")
         print()
-        print(f"  {color('1', '1;36')}  安装或重新配置")
-        print(f"  {color('2', '1;36')}  更新出口链接")
-        print(f"  {color('3', '1;36')}  查看服务状态和上次应用结果")
-        print(f"  {color('4', '1;36')}  设置出口故障时自动直连")
-        print(f"  {color('5', '1;36')}  更新分流规则")
-        print(f"  {color('0', '1;36')}  退出\n")
-        choice = prompt("请选择")
+        for number, text in (("1", "安装或重新配置"), ("2", "更换出口链接"),
+                             ("3", "服务与出口状态"), ("4", "故障自动直连"),
+                             ("5", "应用本地分流规则"), ("0", "退出")):
+            if number == "0":
+                print()
+            print(f"  {color(number, '1;36')}  {text}")
+        print(color("┄" * 36, "90"))
+        choice = prompt("请选择 [0-5]")
         try:
             if choice == "0":
                 return
             if choice == "1":
                 heading("安装或重新配置")
                 path, service = prompt_target()
-                if install(path, service, prompt_outbound(), first_install=True):
+                known = target is not None and target[0] == path
+                if install(path, service, prompt_outbound(), first_install=True, registered=known):
                     save_manager(script_data, path, service)
                     target = (path, service)
             elif choice == "2" and target:
-                heading("更新出口链接")
-                path, service = target
-                install(path, service, prompt_outbound())
+                heading("更换出口链接")
+                install(*target, prompt_outbound())
             elif choice == "3":
                 show_service_status(target)
                 prompt("按回车返回主菜单")
             elif choice == "4" and target:
-                heading("设置出口故障时自动直连")
-                print("  1  开启\n  2  关闭\n  0  返回")
+                heading("故障自动直连")
+                status("说明", "开启后约每 30 秒探测，失败时新连接使用本机 IP。", "33")
+                print("\n  1  开启\n  2  关闭\n  0  返回")
                 mode = prompt("请选择", "0")
                 if mode in {"1", "2"}:
                     install(*target, None, failover=mode == "1")
                 elif mode != "0":
                     status("提示", "请输入 0、1 或 2。", "33")
             elif choice == "5" and target:
-                heading("更新分流规则")
-                status("规则", "将应用当前脚本的域名规则，沿用现有出口和故障回退设置。")
+                heading("应用本地分流规则")
+                status("规则来源", f"gg v{VERSION} 内置列表 · 不联网下载")
                 install(*target, None)
             elif choice in {"2", "4", "5"}:
                 status("提示", "请先选择 1 完成安装。", "33")
@@ -724,8 +959,14 @@ def menu(script, script_data):
                 status("提示", "请输入 0 到 5。", "33")
         except SetupError as error:
             status("错误", str(error), "31")
-        except (OSError, ValueError, subprocess.SubprocessError, getpass.GetPassWarning) as error:
-            status("错误", f"操作失败（{type(error).__name__}）。请检查文件路径、JSON 格式与服务状态。", "31")
+        except subprocess.TimeoutExpired:
+            status("超时", "服务或校验命令响应超时，请用菜单 3 检查状态。", "31")
+        except OSError as error:
+            status("文件或命令错误", f"{error.strerror or type(error).__name__} · 请检查路径和权限。", "31")
+        except getpass.GetPassWarning:
+            status("输入失败", "当前终端无法隐藏链接，请切换到交互式终端。", "31")
+        except (ValueError, KeyError, TypeError, AttributeError, IndexError, subprocess.SubprocessError):
+            status("操作失败", "请核对 JSON 各字段的类型、出口配置和服务状态。", "31")
 
 
 def main():
