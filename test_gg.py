@@ -186,10 +186,71 @@ class Install(unittest.TestCase):
         with self.assertRaises(ERR):
             self.apply(SS)
         self.assertTrue(self.apply(SS, ["reset", "yes"], first_install=True, registered=True))
-        self.assertEqual(json.loads(self.path.read_bytes()), managed())
+        expected = managed()
+        expected["routing"]["rules"].extend(cfg["routing"]["rules"])
+        self.assertEqual(json.loads(self.path.read_bytes()), expected)
         self.assertEqual(next(self.root.glob(".v2ray-backup-*")).read_bytes(), original)
         self.assertEqual(gg["read_record"]()["result"], "success")
         self.assertFalse(list(self.root.glob(".v2ray-candidate-*")))
+
+    def test_first_install_only_drops_exact_warp_out_rules(self):
+        cfg = copy.deepcopy(BASE)
+        cfg["api"] = {"tag": "api", "services": ["StatsService"]}
+        cfg["outbounds"].extend([{"tag": "block", "protocol": "blackhole"},
+                                 {"tag": "warp-out", "protocol": "socks"},
+                                 {"tag": "warp-out-backup", "protocol": "socks"}])
+        api = {"type": "field", "inboundTag": ["api-in"], "outboundTag": "api"}
+        block = {"type": "field", "ip": ["geoip:private"], "outboundTag": "block"}
+        warp = {"type": "field", "port": "443", "outboundTag": "warp-out"}
+        similar = dict(warp, outboundTag="warp-out-backup")
+        balance = {"type": "field", "port": "53", "balancerTag": "warp-out"}
+        direct = {"type": "field", "domain": ["full:warp-out"], "outboundTag": "direct"}
+        cfg["routing"] = {"domainStrategy": "AsIs", "balancers": [{"tag": "warp-out", "selector": ["x"]}],
+                          "rules": [api, warp, block, similar, dict(warp, port="80"), balance, direct]}
+        original = self.save(cfg)
+        self.assertFalse(self.apply(SS, [""], first_install=True))
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertTrue(self.apply(SS, first_install=True))
+        result = json.loads(self.path.read_bytes())
+        self.assertTrue(gg["has_private_block"](result))
+        self.assertEqual(result["routing"]["rules"], [api, block, gg["GOOGLE_RULE"], similar, balance, direct])
+        self.assertEqual(result["routing"]["balancers"], cfg["routing"]["balancers"])
+        self.assertEqual(result["outbounds"], cfg["outbounds"] + [SS])
+        self.assertEqual(result["api"], cfg["api"])
+        self.assertEqual(next(self.root.glob(".v2ray-backup-*")).read_bytes(), original)
+        self.assertIn("保留 5 条", self.log.getvalue())
+
+    def test_warp_out_matching_is_exact_and_only_on_first_install(self):
+        rule = {"type": "field", "outboundTag": "warp-out", "port": "443"}
+        for tag in ("warp", "WARP-OUT", "warp-out-alt", "other-warp-out"):
+            self.assertFalse(gg["is_warp_rule"](dict(rule, outboundTag=tag)))
+        self.assertFalse(gg["is_warp_rule"](dict(rule, balancerTag="pool")))
+        cfg = managed()
+        cfg["routing"]["rules"].append(rule)
+        self.save(cfg)
+        self.assertTrue(self.apply(VLESS, first_install=True, registered=True))
+        self.assertIn(rule, json.loads(self.path.read_bytes())["routing"]["rules"])
+        self.apply(answers=[""])
+        self.assertIn(rule, json.loads(self.path.read_bytes())["routing"]["rules"])
+
+    def test_protected_target_name_collision_aborts(self):
+        cfg = copy.deepcopy(BASE)
+        cfg["outbounds"].append({"tag": "warp-out", "protocol": "blackhole"})
+        cfg["routing"] = {"rules": [{"type": "field", "ip": ["geoip:private"], "outboundTag": "warp-out"}]}
+        original = self.save(cfg)
+        with self.assertRaises(ERR):
+            self.apply(SS, first_install=True)
+        self.assertEqual(self.path.read_bytes(), original)
+        self.restart.assert_not_called()
+
+    def test_warp_freedom_not_promoted_to_default(self):
+        cfg = copy.deepcopy(BASE)
+        cfg["outbounds"] = [{"tag": "warp-out", "protocol": "freedom", "sendThrough": "127.0.0.2"}]
+        self.save(cfg)
+        self.assertTrue(self.apply(SS, first_install=True))
+        result = json.loads(self.path.read_bytes())
+        self.assertEqual(result["outbounds"][0], {"protocol": "freedom", "settings": {}})
+        self.assertEqual(result["outbounds"][1], cfg["outbounds"][0])
 
     def test_change_while_confirming(self):
         self.save(managed())

@@ -23,7 +23,8 @@ from uuid import UUID
 import warnings
 
 
-VERSION = "2.0"
+VERSION = "2.0.1"
+WARP_TAG = "warp-out"
 STALE_SECONDS = 90
 BACKUP_COUNT = 5
 TAG = "google-services-egress"
@@ -362,15 +363,22 @@ def merge(config, outbound, failover=None, *, rules_only=False, update_domains=T
         if failover is None:
             return
     else:
-        # Only a confirmed first takeover may choose a new default outbound.
-        if rules:
-            raise SetupError("首次接管前必须确认如何处理已有规则。")
-        freedom = next((entry for entry in outbounds if is_direct(entry)), None)
+        # Keep every existing rule in order, including local exceptions and API routes.
+        freedom = next((entry for entry in outbounds
+                        if entry.get("tag") != WARP_TAG and is_direct(entry)), None)
         if freedom is not None:
             outbounds.remove(freedom)
         outbounds.insert(0, freedom or {"protocol": "freedom", "settings": {}})
         outbounds.append(outbound)
-        rules.append(dict(FAILOVER_RULE if enabled else GOOGLE_RULE))
+        protected = {t for t, o in by_tag.items() if o.get("protocol") == "blackhole"}
+        api_tag = (config.get("api") or {}).get("tag")
+        if api_tag:
+            protected.add(api_tag)
+        position = max((i + 1 for i, r in enumerate(rules) if r.get("outboundTag") in protected),
+                       default=0)
+        rules.insert(position, dict(FAILOVER_RULE if enabled else GOOGLE_RULE))
+        if not enabled:
+            return
 
     configure_status_api(config, rules, enabled)
     if enabled and STATUS_RULE not in rules:
@@ -484,6 +492,12 @@ def show_outbound_status(path, state):
         return
     cfg = decode_config(path.read_bytes())
     rules = cfg.get("routing", {}).get("rules", [])
+    present = has_private_block(cfg)
+    status("私网规则", ("配置含 " if present else "未找到 ") + "geoip:private → blackhole",
+           "32" if present else "33")
+    warp_count = sum(is_warp_rule(r) for r in rules)
+    if warp_count:
+        status("现有规则", f"仍有 {warp_count} 条指向 {WARP_TAG}。", "33")
     rule = managed_rule(rules)
     exits = cfg.get("outbounds", [])
     targets = [o for o in exits if o.get("tag") == TAG]
@@ -678,27 +692,42 @@ def rotate_backups(path):
         obsolete.unlink()
 
 
+def is_warp_rule(rule):
+    # Exact outbound reference only. Do not infer ownership from a name fragment,
+    # a domain, a balancer, a port or the outbound protocol.
+    return rule.get("outboundTag") == WARP_TAG and "balancerTag" not in rule
+
+
+def has_private_block(config):
+    deny = {o["tag"] for o in config.get("outbounds", [])
+            if o.get("tag") and o.get("protocol") == "blackhole"}
+    return any(r.get("outboundTag") in deny and isinstance(r.get("ip"), list)
+               and "geoip:private" in r["ip"]
+               for r in config.get("routing", {}).get("rules", []))
+
+
 def takeover(config, registered):
     rules = config.get("routing", {}).get("rules", [])
-    if rules:
-        tags = {o["tag"]: o.get("protocol") for o in config.get("outbounds", []) if o.get("tag")}
-        api = (config.get("api") or {}).get("tag")
-        counts = {"直连": 0, "拦截": 0, "API": 0, "代理或其他": 0}
-        for rule in rules:
-            tag = rule.get("outboundTag")
-            kind = "API" if api and tag == api else {
-                "freedom": "直连", "blackhole": "拦截"
-            }.get(tags.get(tag), "代理或其他")
-            counts[kind] += 1
-        status("原有规则", " · ".join(f"{k} {v}" for k, v in counts.items() if v), "33")
-        status("接管提示", f"确认后先备份，再清空全部 {len(rules)} 条旧规则。", "33")
+    kept = [r for r in rules if not is_warp_rule(r)]
+    removed = len(rules) - len(kept)
+    if removed and ((config.get("api") or {}).get("tag") == WARP_TAG
+                    or any(o.get("tag") == WARP_TAG and o.get("protocol") in {"blackhole", "dns"}
+                           for o in config.get("outbounds", []))):
+        raise SetupError("warp-out 被拦截、DNS 或 API 占用，已停止接管，未修改配置。")
     if registered:
         status("注意", "此路径已登记，但 gg 出口已消失，可能被其他程序改写。", "33")
-        if prompt("输入 reset 重新接管并替换旧规则，回车取消") != "reset":
+        if prompt("输入 reset 重新接管，回车取消") != "reset":
             status("取消", "已保留原配置。", "33")
             return False
     if rules:
-        rules.clear()
+        status("原有规则", f"共 {len(rules)} 条 · 保留 {len(kept)} 条")
+        if removed:
+            status("WARP 清理", f"确认后仅移除指向 {WARP_TAG} 的 {removed} 条规则，保留出口定义。", "33")
+        else:
+            status("WARP 清理", f"未发现指向 {WARP_TAG} 的规则，不删除任何原规则。", "32")
+        if has_private_block(config):
+            status("私网规则", "保留 geoip:private → blackhole", "32")
+        rules[:] = kept
     return True
 
 
